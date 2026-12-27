@@ -12,7 +12,12 @@ import json
 import os
 import random
 import socket
+import subprocess
 import sys
+import base64
+import re
+import shutil
+import urllib.request
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +36,9 @@ HOLD = {1: 20, 2: 25, 3: 30, 4: 40}
 REBEL_COST = {1: 1, 2: 1, 3: 2, 4: 2}
 LEVELS = {"light": 2, "mid": 3, "heavy": 4}
 LEVEL_AR = {"light": "خفيف", "mid": "متوسط", "heavy": "عنيف"}
+MEDIA_DIR = os.path.join(HERE, "media")
+PUBLIC = {"url": None, "proc": None}
+CF_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-%s"
 
 
 # ---------- helpers ----------
@@ -104,6 +112,11 @@ def project(g):
             "type": c["t"], "wave": c["w"], "intensity": c["w"],
             "text": c["m"], "is_mandatory": False, "is_shadow": False, "is_used": True,
         }
+    for m in g.get("media", []):
+        DB["media_uploads"]["%s:%s" % (code, m["id"])] = {
+            "id": "%s:%s" % (code, m["id"]), "room_id": code, "file": m["id"] + "." + m["ext"],
+            "uploaded_by": m.get("by"), "created_at": m["at"],
+            "expires_at": m["at"] + 6 * 3600, "is_deleted": False}
     for row in g.get("played_cards", []):
         DB["played_cards"]["%s:%s" % (code, row["id"])] = row
     for row in g.get("power_actions", []):
@@ -127,7 +140,13 @@ def save():
 
 def wipe(code):
     """مسح الغرفة: كل صف مربوط بيها في كل جدول بيروح. البنك (room_id=null) بيفضل."""
-    GAMES.pop(code, None)
+    g_old = GAMES.pop(code, None)
+    if g_old:
+        for m in g_old.get("media", []):
+            try:
+                os.remove(os.path.join(MEDIA_DIR, m["id"] + "." + m["ext"]))
+            except Exception:
+                pass
     removed = 0
     for table in ("rooms", "room_players", "cards", "room_harmony",
                   "played_cards", "power_actions", "media_uploads", "session_logs"):
@@ -245,6 +264,7 @@ def view_for(g, pid):
         "safeword": g.get("safeword"),
         "log": [{"w": e["w"], "k": e["k"], "who": e["who"], "text": e["text"]} for e in g["log"]],
         "final": g["final"],
+        "media": [{"id": m["id"], "at": m["at"], "kind": m.get("kind", "photo")} for m in g.get("media", [])],
         "titles": C.TITLES_F if oth["g"] == "f" else C.TITLES_M,
     }
     ph = g["phase"]
@@ -616,6 +636,7 @@ def new_game(level, visual, name, gender):
         "shadow_ctx": None, "pending_card": None,
         "safeword": None, "sw_mismatch": False, "log": [],
         "ending": [None, None], "ended_by": "", "end_reason": "", "wiped": False,
+        "ver": 0, "media": [],
     }
 
 
@@ -687,7 +708,27 @@ class H(BaseHTTPRequestHandler):
                 if g is None:
                     return
                 if len(parts) == 4:
-                    return self.ok({"room": view_for(g, pid)})
+                    return self.ok({"room": view_for(g, pid), "ver": g.get("ver", 0)})
+                if parts[4] == "media" and len(parts) == 6:
+                    mid = parts[5]
+                    for m in g.get("media", []):
+                        if m["id"] == mid:
+                            fp = os.path.join(MEDIA_DIR, mid + "." + m["ext"])
+                            if os.path.exists(fp):
+                                with open(fp, "rb") as f:
+                                    return self._send(200, f.read(),
+                                                      "image/%s" % ("jpeg" if m["ext"] == "jpg" else m["ext"]))
+                    return self.fail(404, "no_media", "الصورة مش موجودة.")
+                if parts[4] == "wait":
+                    since = int((q.get("since") or ["-1"])[0])
+                    deadline = time.time() + min(25, int((q.get("timeout") or ["20"])[0]))
+                    while time.time() < deadline:
+                        if g.get("ver", 0) != since:
+                            break
+                        time.sleep(0.25)
+                        if GAMES.get(code) is None:
+                            return self.fail(404, "room_not_found", "الغرفة اتمسحت.")
+                    return self.ok({"room": view_for(g, pid), "ver": g.get("ver", 0)})
                 if parts[4] == "logs":
                     return self.ok({"logs": g["log"]})
                 if parts[4] == "cards":
@@ -722,6 +763,7 @@ class H(BaseHTTPRequestHandler):
                              (b.get("tempName") or "أنا").strip()[:20],
                              "f" if b.get("gender") == "f" else "m")
                 GAMES[g["code"]] = g
+                g["ver"] = 1
                 save()
                 host = self.headers.get("Host") or "localhost:8099"
                 print("\n  غرفة %s\n  الرابط التاني: http://%s/?code=%s\n" % (g["code"], host, g["code"]))
@@ -749,6 +791,7 @@ class H(BaseHTTPRequestHandler):
                                      "rebellions": 2, "shadow_used": 0, "submitted": False,
                                      "sw_submitted": False, "safeword": None, "secrets": {}})
                 g["phase"] = "safeword"
+                g["ver"] = g.get("ver", 0) + 1
                 save()
                 return self.ok({"roomCode": code, "token": g["players"][1]["token"],
                                 "room": view_for(g, 1)}, 201)
@@ -761,6 +804,7 @@ class H(BaseHTTPRequestHandler):
                 self.dispatch(method, g, pid, rest, b)
             except Exception as e:
                 return self.fail(409, "invalid_state", str(e) or "مش وقته.")
+            g["ver"] = g.get("ver", 0) + 1
             save()
 
     def dispatch(self, method, g, pid, rest, b):
@@ -796,6 +840,32 @@ class H(BaseHTTPRequestHandler):
             return do(a="card_del", id=rest[1])
         if head == "cards" and len(rest) == 2 and method == "PATCH":
             return do(a="card_edit", id=rest[1], text=b.get("text"))
+        if head == "media" and method == "POST":
+            data = b.get("data") or ""
+            m = re.match(r"data:(image/[a-z+]+);base64,(.+)", data, re.S)
+            if not m:
+                raise ValueError("الصورة مش مقروءة.")
+            raw = base64.b64decode(m.group(2)[:8 * 1024 * 1024])
+            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(m.group(1), "jpg")
+            os.makedirs(MEDIA_DIR, exist_ok=True)
+            mid = "%s-%d" % (g["code"], int(time.time() * 1000) % 10 ** 9)
+            with open(os.path.join(MEDIA_DIR, mid + "." + ext), "wb") as f:
+                f.write(raw)
+            g.setdefault("media", []).append({"id": mid, "ext": ext, "at": time.time(),
+                                              "kind": "photo", "by": pid})
+            g["ver"] = g.get("ver", 0) + 1
+            return self.ok({"room": view_for(g, pid), "mediaId": mid})
+
+        if head == "media" and len(rest) == 2 and method == "DELETE":
+            for m in list(g.get("media", [])):
+                if m["id"] == rest[1]:
+                    try:
+                        os.remove(os.path.join(MEDIA_DIR, m["id"] + "." + m["ext"]))
+                    except FileNotFoundError:
+                        pass
+                    g["media"].remove(m)
+            return self.ok({"room": view_for(g, pid)})
+
         if head == "shadow" and method == "POST":
             return do(a="shadow_write", text=b.get("text"))
         if head == "played-cards" and method == "POST":
@@ -833,6 +903,65 @@ class H(BaseHTTPRequestHandler):
         return self.fail(404, "no_route", "مفيش مسار كده.")
 
 
+def cf_binary():
+    name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
+    local = os.path.join(HERE, "bin", name)
+    if os.path.exists(local):
+        return local
+    if shutil.which("cloudflared"):
+        return shutil.which("cloudflared")
+    if os.name == "nt":
+        plat = "windows-amd64.exe"
+    else:
+        mach = os.uname().machine
+        if os.uname().sysname.lower() == "darwin":
+            plat = "darwin-arm64" if mach in ("arm64", "aarch64") else "darwin-amd64"
+        else:
+            plat = "linux-arm64" if mach in ("arm64", "aarch64") else "linux-amd64"
+    os.makedirs(os.path.dirname(local), exist_ok=True)
+    print("  بنزّل cloudflared أول مرة...", flush=True)
+    try:
+        urllib.request.urlretrieve(CF_URL % plat, local)
+    except Exception as e:
+        print("  !! مش قادر أنزّل cloudflared:", e, flush=True)
+        return None
+    if os.name != "nt":
+        os.chmod(local, 0o755)
+    return local
+
+
+def tunnel_once(port):
+    cf = cf_binary()
+    if not cf:
+        return None
+    try:
+        pr = subprocess.Popen([cf, "tunnel", "--url", "http://127.0.0.1:%d" % port,
+                               "--no-autoupdate"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              text=True, bufsize=1)
+    except Exception as e:
+        print("  !! النفق ما اشتغلش:", e, flush=True)
+        return None
+    PUBLIC["proc"] = pr
+    for line in pr.stderr:
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
+        if m:
+            PUBLIC["url"] = m.group(0)
+            print("\n  الرابط العام (بيشتغل من أي مكان):\n  %s\n" % PUBLIC["url"], flush=True)
+            break
+    return pr
+
+
+def tunnel_watchdog(port):
+    while True:
+        pr = PUBLIC.get("proc")
+        if pr is None or pr.poll() is not None:
+            PUBLIC["url"] = None
+            print("  النفق وقع. بشغّله تاني...", flush=True)
+            tunnel_once(port)
+        time.sleep(5)
+
+
 def lan_ips():
     ips = []
     try:
@@ -859,6 +988,16 @@ def main():
     print("\n  PULSE")
     for ip in lan_ips():
         print("  http://%s:%d" % (ip, port))
+    if "--no-tunnel" not in sys.argv:
+        threading.Thread(target=tunnel_watchdog, args=(port,), daemon=True).start()
+        for _ in range(60):
+            if PUBLIC["url"]:
+                break
+            time.sleep(0.25)
+    if PUBLIC["url"]:
+        print("  من أي مكان: %s   (الرابط لوحده مش كفاية، الكود مطلوب)" % PUBLIC["url"])
+    else:
+        print("  من غير نفق (محلي بس). شغّله من غير --no-tunnel عشان يفتح نفق.")
     print("  الحالة: الرام + %s" % STATE_FILE)
     print("  Ctrl+C عشان تقفل\n")
     try:

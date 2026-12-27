@@ -1,5 +1,14 @@
 # الحالة الحيّة للجلسة: ملف واحد فيه الجلسة الشغالة، وعمره ما يتكمّت
 pulse-state.json
 sallama/pulse-state.json
+
+# الصور اللي بتترفع في الجلسة
+media/
+sallama/media/
+
+# cloudflared اللي بيتنزّل أول تشغيل (ملف تنفيذي كبير، مش من الكود)
+bin/
+sallama/bin/
+
 __pycache__/
 *.pyc

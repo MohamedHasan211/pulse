@@ -10,6 +10,7 @@
 """
 import json
 import os
+import socket as _sock
 import subprocess
 import time
 import urllib.error
@@ -21,6 +22,13 @@ SHOTS = os.path.join(HERE, "shots")
 STATE = os.path.join(HERE, "pulse-state.json")
 os.makedirs(SHOTS, exist_ok=True)
 CHROME = "/usr/bin/google-chrome"
+PIN = os.environ.get("PULSE_DNS_PIN")
+if PIN:
+    _h, _ip = PIN.split("=")
+    _orig = _sock.getaddrinfo
+    def _gai(host, port, *a, **k):
+        return _orig(_ip if host == _h else host, port, *a, **k)
+    _sock.getaddrinfo = _gai
 CODE = None
 
 
@@ -92,12 +100,18 @@ class P:
         self.view = j["data"]["room"]; return self.view
 
     def shot(self, tag):
+        if os.environ.get("NO_SHOTS"):
+            print("   (shot %s skipped)" % tag)
+            return None
         path = os.path.join(SHOTS, "%s.png" % tag)
+        extra = []
+        if PIN:
+            extra = ["--host-resolver-rules=MAP %s %s" % (_h, _ip)]
         subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
                         "--hide-scrollbars", "--window-size=390,844",
                         "--force-device-scale-factor=2", "--virtual-time-budget=6000",
                         "--user-data-dir=/tmp/chrome-%s-%s" % (tag, self.label),
-                        "--screenshot=" + path,
+                        "--screenshot=" + path] + extra + [
                         "%s/?code=%s&token=%s" % (BASE, CODE, self.token)],
                        check=True, capture_output=True)
         print("   shot %s" % os.path.basename(path))

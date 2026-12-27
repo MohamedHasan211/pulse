@@ -1,0 +1,5 @@
+# الحالة الحيّة للجلسة: ملف واحد فيه الجلسة الشغالة، وعمره ما يتكمّت
+pulse-state.json
+sallama/pulse-state.json
+__pycache__/
+*.pyc

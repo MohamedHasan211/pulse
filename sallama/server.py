@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+PULSE — سيرفر محلي. الموبايلين بيفتحوه على نفس الواي فاي (أو من بره بالـ IP).
+كل حاجة في الرام + ملف pulse-state.json جنب السيرفر.
+الملف بيتمسح خالص لما الجلسة تخلص، إلا لو الاتنين طلبوا يحتفظوا بملخص.
+
+  python3 server.py
+  python3 server.py --port 9000
+"""
+import json
+import os
+import random
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+import content as C
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(HERE, "pulse-state.json")
+LOCK = threading.Lock()
+GAMES = {}
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+PER_WAVE = 4
+HOLD = {1: 20, 2: 25, 3: 30, 4: 40}
+REBEL_COST = {1: 1, 2: 1, 3: 2, 4: 2}
+LEVELS = {"light": 2, "mid": 3, "heavy": 4}
+LEVEL_AR = {"light": "خفيف", "mid": "متوسط", "heavy": "عنيف"}
+
+
+# ---------- helpers ----------
+def new_code():
+    while True:
+        c = "".join(random.choice(ALPHABET) for _ in range(4))
+        if c not in GAMES:
+            return c
+
+
+def new_token():
+    return "".join(random.choice(ALPHABET + ALPHABET.lower()) for _ in range(18))
+
+
+def db_new():
+    """شكل قاعدة البيانات اللي طلبه: كل جدول مربوط بالغرفة، وكل حاجة بتتمسح معاها."""
+    return {"rooms": {}, "room_players": {}, "cards": {}, "room_harmony": {},
+            "played_cards": {}, "power_actions": {}, "media_uploads": {}, "session_logs": {}}
+
+
+DB = db_new()
+_seeded = False
+
+
+def seed_bank():
+    """بنك البطاقات اللي بيتشحن مع اللعبة: cards بـ room_id = null."""
+    global _seeded
+    if _seeded:
+        return
+    for i, row in enumerate(C.CARDS + C.HIS_CARDS):
+        w, t, m, f = row
+        DB["cards"]["bank:%d" % i] = {"id": "bank:%d" % i, "room_id": None, "created_by": None,
+                                      "type": t, "wave": w, "intensity": w,
+                                      "text": f or m, "text_m": m, "text_f": f or m, "authored_by": "him" if i >= len(C.CARDS) else None,
+                                      "is_mandatory": False, "is_shadow": False, "is_used": False}
+    _seeded = True
+
+
+def project(g):
+    """بنكتب الجداول من حالة اللعبة. الملف هو الشكل، والرام هو المحرك."""
+    code = g["code"]
+    seed_bank()
+    DB["rooms"][code] = {
+        "id": code, "code": code, "max_intensity": g["level"], "allow_media": g["visual"],
+        "safe_word": g.get("safeword"), "current_wave": g["wave"],
+        "status": "waiting" if g["phase"] == "lobby" else ("finished" if g["phase"] in ("ending", "kept", "done") else "active"),
+        "created_at": g["created"], "expires_at": g["created"] + 6 * 3600,
+    }
+    for i, p in enumerate(g["players"]):
+        DB["room_players"]["%s:%d" % (code, i)] = {
+            "id": "%s:%d" % (code, i), "room_id": code, "idx": i,
+            "temp_name": p["name"], "display_name": p["title"],
+            "role": "holder" if g["holder"] == i else "receiver",
+            "is_host": i == 0, "is_connected": True, "token": p["token"],
+            "rebellions": p["rebellions"], "shadow_used": p["shadow_used"],
+        }
+        sec = p.get("secrets") or {}
+        if sec:
+            DB["room_harmony"]["%s:%d" % (code, i)] = {
+                "id": "%s:%d" % (code, i), "room_id": code, "player_idx": i,
+                "want_most": sec.get("want", {}).get("t", ""),
+                "willing": sec.get("take", {}).get("t", ""),
+                "not_willing": sec.get("no", {}).get("t", ""),
+                "want_chips": sec.get("want", {}).get("chips", []),
+                "take_chips": sec.get("take", {}).get("chips", []),
+                "no_chips": sec.get("no", {}).get("chips", []),
+            }
+    for c in g["custom"]:
+        DB["cards"]["%s:%s" % (code, c["id"])] = {
+            "id": "%s:%s" % (code, c["id"]), "room_id": code, "created_by": c.get("by"),
+            "type": c["t"], "wave": c["w"], "intensity": c["w"],
+            "text": c["m"], "is_mandatory": False, "is_shadow": False, "is_used": True,
+        }
+    for row in g.get("played_cards", []):
+        DB["played_cards"]["%s:%s" % (code, row["id"])] = row
+    for row in g.get("power_actions", []):
+        DB["power_actions"]["%s:%s" % (code, row["id"])] = row
+    for i, e in enumerate(g["log"]):
+        DB["session_logs"]["%s:%d" % (code, i)] = {
+            "id": "%s:%d" % (code, i), "room_id": code, "event_type": e["k"],
+            "event_data": {"who": e["who"], "text": e["text"], "wave": e["w"]},
+            "created_at": e["t"]}
+
+
+def save():
+    try:
+        for g in GAMES.values():
+            project(g)
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(DB, f, ensure_ascii=False, indent=1, default=list)
+    except Exception as e:
+        print("!! مش قادر أكتب الحالة:", repr(e), flush=True)
+
+
+def wipe(code):
+    """مسح الغرفة: كل صف مربوط بيها في كل جدول بيروح. البنك (room_id=null) بيفضل."""
+    GAMES.pop(code, None)
+    removed = 0
+    for table in ("rooms", "room_players", "cards", "room_harmony",
+                  "played_cards", "power_actions", "media_uploads", "session_logs"):
+        for k in [k for k, v in DB[table].items() if v.get("room_id") == code or k == code]:
+            DB[table].pop(k, None)
+            removed += 1
+    if GAMES:
+        save()
+    else:
+        DB.update(db_new())
+        globals()['_seeded'] = False
+        seed_bank()
+        try:
+            os.remove(STATE_FILE)
+        except FileNotFoundError:
+            pass
+    print("  اتمسح %s: %d صف" % (code, removed))
+
+
+def other(p):
+    return 1 - p
+
+
+def bank_card(i, row):
+    w, t, m, f = row
+    return {"id": "b%d" % i, "w": w, "t": t, "m": m, "f": f or m, "src": "bank"}
+
+
+def theme_card(tid, w):
+    _, label, m, f = C.THEME_BY_ID[tid]
+    return {"id": "s" + tid, "w": w, "t": C.USE, "m": m, "f": f or m, "src": "harmony", "label": label}
+
+
+def text_of(card, gender):
+    return card["f"] if gender == "f" else card["m"]
+
+
+def build_deck(g, w):
+    pool = [bank_card(i, r) for i, r in enumerate(C.CARDS)
+            if r[0] == w and ("b%d" % i) not in g["hidden"]]
+    pool += [{"id": "h%d" % i, "w": r[0], "t": r[1], "m": r[2], "f": r[3] or r[2], "src": "him"}
+             for i, r in enumerate(C.HIS_CARDS) if r[0] == w and ("h%d" % i) not in g["hidden"]]
+    pool += [c for c in g["session_cards"] if c["w"] == w]
+    pool += [c for c in g["custom"] if c["w"] == w]
+    random.shuffle(pool)
+    return pool
+
+
+def draw(g, n=1):
+    return [g["deck"].pop(0) for _ in range(min(n, len(g["deck"])))]
+
+
+def pname(g, pid):
+    p = g["players"][pid]
+    return p["title"] or p["name"]
+
+
+def log(g, kind, text, pid=None):
+    g["log"].append({"t": time.time(), "w": g["wave"], "k": kind,
+                     "who": g["players"][pid]["name"] if pid is not None else "",
+                     "text": text})
+    g["log"] = g["log"][-60:]
+
+
+def start_wave(g, w, first=False):
+    g["wave"] = w
+    g["played"] = 0
+    g["gate"] = [None, None]
+    g["final"] = False
+    g["hand"] = []
+    g["current"] = None
+    g["deck"] = build_deck(g, w)
+    for p in g["players"]:
+        p["title"] = None          # الاسم الحقير مؤقت، بيقع مع الموجة
+    if first:
+        g["holder"] = random.randint(0, 1)
+    else:
+        g["holder"] = other(g["holder"]) if random.random() < 0.7 else g["holder"]
+    if w == 4 and not g["submission_used"]:
+        g["deck"].insert(0, {"id": "sub", "w": 4, "t": C.COL,
+                             "m": C.HIS_SUBMISSION, "f": C.HIS_SUBMISSION, "src": "him"})
+    g["phase"] = "wave_start"
+
+
+def compute_overlap(g):
+    a, b = g["players"]
+    def ids(p, slot):
+        return set((p.get("secrets") or {}).get(slot, {}).get("chips", []))
+    shared = (ids(a, "want") | ids(a, "take")) & (ids(b, "want") | ids(b, "take"))
+    banned = ids(a, "no") | ids(b, "no")
+    shared -= banned
+    g["session_cards"] = [theme_card(t, 2) for t in shared]
+    g["overlap"] = {"shared": [C.THEME_BY_ID[t][1] for t in shared],
+                    "removed": len(banned), "cards": len(shared)}
+
+
+# ---------- view ----------
+def view_for(g, pid):
+    if g["phase"] == "lobby":
+        return {"screen": "lobby", "code": g["code"],
+                "joined": [p["name"] for p in g["players"]],
+                "level": LEVEL_AR.get(g["level"], "متوسط"), "visual": g["visual"]}
+
+    me, oth = g["players"][pid], g["players"][other(pid)]
+    w = C.WAVES[min(g["wave"], 4) - 1]
+    v = {
+        "code": g["code"], "wave": g["wave"], "wave_name": w["name"], "wave_en": w["en"],
+        "wave_line": w["line"], "accent": w["accent"], "bg1": w["bg1"], "bg2": w["bg2"],
+        "played": g["played"], "per_wave": PER_WAVE,
+        "holder": pname(g, g["holder"]), "i_hold": g["holder"] == pid,
+        "me": {"name": me["name"], "title": me["title"], "g": me["g"],
+               "rebellions": me["rebellions"]},
+        "other": {"name": oth["name"], "title": oth["title"], "g": oth["g"],
+                  "rebellions": oth["rebellions"]},
+        "safeword": g.get("safeword"),
+        "log": [{"w": e["w"], "k": e["k"], "who": e["who"], "text": e["text"]} for e in g["log"]],
+        "final": g["final"],
+        "titles": C.TITLES_F if oth["g"] == "f" else C.TITLES_M,
+    }
+    ph = g["phase"]
+
+    if ph == "safeword":
+        v["screen"] = "safeword"
+        v["submitted"] = me["sw_submitted"]
+        v["other_submitted"] = oth["sw_submitted"]
+        v["mismatch"] = g.get("sw_mismatch")
+
+    elif ph == "harmony":
+        v["screen"] = "harmony"
+        v["submitted"] = me["submitted"]
+        v["other_submitted"] = oth["submitted"]
+        v["themes"] = [{"id": t[0], "label": t[1]} for t in C.THEMES]
+
+    elif ph == "reveal":
+        v["screen"] = "reveal"
+        v["overlap"] = g["overlap"]
+
+    elif ph == "wave_start":
+        v["screen"] = "wave_start"
+
+    elif ph == "turn":
+        v["screen"] = "turn"
+        if g["holder"] == pid:
+            v["hand"] = [{"i": i, "t": C.TYPE_AR.get(c["t"], c["t"]),
+                          "text": text_of(c, oth["g"]), "src": c["src"]} for i, c in enumerate(g["hand"])]
+        else:
+            v["wait"] = "%s بيختار البطاقة." % oth["name"]
+
+    elif ph == "respond":
+        c = g["current"]
+        v["screen"] = "respond"
+        v["card"] = {"t": C.TYPE_AR.get(c["t"], c["t"]), "text": text_of(c, me["g"]), "src": c["src"]}
+        v["rebel_cost"] = REBEL_COST[g["wave"]]
+        v["can_rebel"] = me["rebellions"] > 0
+        v["i_respond"] = g["holder"] != pid
+        if g["holder"] == pid:
+            v["wait"] = "%s قدام البطاقة." % oth["name"]
+
+    elif ph == "shadow":
+        v["screen"] = "shadow"
+        sh = g["shadow"]
+        if sh["to"] == pid:
+            v["shadow_text"] = sh["text"]
+            v["shadow_from"] = pname(g, sh["by"])
+            v["i_target"] = True
+        else:
+            v["i_target"] = False
+            v["wait"] = "%s قدام بطاقتك." % oth["name"]
+
+    elif ph == "apology":
+        v["screen"] = "apology"
+        rb = g["rebel"]
+        if rb["by"] == pid:
+            v["cost_cards"] = rb["cards"]
+            v["i_pay"] = True
+        else:
+            v["i_pay"] = False
+            v["wait"] = "%s بيدفع تمن العصيان." % oth["name"]
+
+    elif ph == "after":
+        v["screen"] = "after"
+        v["left"] = max(0, int(g["after_until"] - time.time()))
+        v["hold"] = HOLD[g["wave"]]
+
+    elif ph == "gate":
+        v["screen"] = "gate"
+        v["i_voted"] = g["gate"][pid]
+        v["other_voted"] = g["gate"][other(pid)]
+        v["can_up"] = g["wave"] < g["max_wave"]
+        v["level"] = LEVEL_AR.get(g["level"], "متوسط")
+
+    elif ph == "final_pick":
+        v["screen"] = "final_pick"
+
+    elif ph == "ending":
+        v["screen"] = "ending"
+        v["ended_by"] = g.get("ended_by", "")
+        v["reason"] = g.get("end_reason", "")
+        v["i_chose"] = g["ending"][pid]
+        v["other_chose"] = g["ending"][other(pid)]
+
+    elif ph == "kept":
+        v["screen"] = "kept"
+        v["file"] = g.get("summary_file", "")
+
+    elif ph == "done":
+        v["screen"] = "done"
+        v["summary"] = {"wave": g["wave"], "wave_name": C.WAVES[g["wave"] - 1]["name"],
+                        "played": g["played"], "flips": g.get("flips", 0),
+                        "refusals": g.get("refusals", 0),
+                        "shared": (g.get("overlap") or {}).get("shared", [])}
+    return v
+
+
+# ---------- actions ----------
+def act_harmony(g, pid, a):
+    s = a.get("secrets") or {}
+    clean = {}
+    for slot in ("want", "take", "no"):
+        item = s.get(slot) or {}
+        chips = [c for c in (item.get("chips") or []) if c in C.THEME_BY_ID][:2]
+        clean[slot] = {"t": (item.get("t") or "").strip()[:140], "chips": chips}
+    g["players"][pid]["secrets"] = clean
+    g["players"][pid]["submitted"] = True
+    if all(p["submitted"] for p in g["players"]):
+        compute_overlap(g)
+        g["phase"] = "reveal"
+
+
+def begin_turn(g):
+    sh = g["shadow"]
+    if sh and sh["to"] == g["holder"]:
+        g["shadow_ctx"] = "turn"
+        g["phase"] = "shadow"
+        return
+    g["hand"] = draw(g, 2)
+    if not g["hand"]:
+        g["deck"] = build_deck(g, g["wave"])
+        g["hand"] = draw(g, 2)
+    g["phase"] = "turn"
+
+
+def after_card(g):
+    g["played"] += 1
+    g["after_until"] = time.time() + HOLD[g["wave"]]
+    g["phase"] = "after"
+
+
+def finish_turn(g):
+    if g["final"]:
+        g["phase"] = "done"
+        return
+    if g["played"] >= PER_WAVE:
+        g["gate"] = [None, None]
+        g["phase"] = "gate"
+        return
+    begin_turn(g)
+
+
+def act(g, pid, a):
+    k = a.get("a")
+    ph = g["phase"]
+    me = g["players"][pid]
+
+    # ---- kill switch: في أي وقت ----
+    if k == "kill" and ph not in ("lobby", "ending", "kept", "deleted"):
+        g["phase"] = "ending"
+        g["ending"] = [None, None]
+        g["ended_by"] = me["name"]
+        g["end_reason"] = a.get("reason") or "kill"
+        log(g, "system", "الجلسة اتقفلت.")
+        return
+
+    if k == "sw" and ph == "safeword":
+        word = (a.get("word") or "").strip()[:30]
+        if not word:
+            raise ValueError("اكتب كلمة.")
+        me["safeword"] = word
+        me["sw_submitted"] = True
+        a_p, b_p = g["players"]
+        if a_p["sw_submitted"] and b_p["sw_submitted"]:
+            if a_p["safeword"] == b_p["safeword"]:
+                g["safeword"] = a_p["safeword"]
+                g["sw_mismatch"] = False
+                g["phase"] = "harmony"
+            else:
+                g["sw_mismatch"] = True
+                for p in g["players"]:
+                    p["sw_submitted"] = False
+                    p["safeword"] = None
+        return
+
+    if k == "harmony" and ph == "harmony":
+        return act_harmony(g, pid, a)
+
+    if k == "begin" and ph == "reveal":
+        start_wave(g, 1, first=True)
+        return
+
+    if k == "wave_go" and ph == "wave_start":
+        begin_turn(g)
+        return
+
+    if k == "pick" and ph == "turn" and g["holder"] == pid:
+        i = int(a.get("i", 0))
+        if i < 0 or i >= len(g["hand"]):
+            raise ValueError("مفيش بطاقة كده.")
+        card = g["hand"].pop(i)
+        if card["id"] == "sub":
+            g["submission_used"] = True
+        g["current"] = card
+        log(g, "card", text_of(card, g["players"][other(pid)]["g"]), pid)
+        if g["shadow"] and g["shadow"]["to"] == other(pid):
+            g["shadow_ctx"] = "respond"
+            g["pending_card"] = card
+            g["phase"] = "shadow"
+            return
+        g["phase"] = "respond"
+        return
+
+    if k == "obey" and ph == "respond" and g["holder"] != pid:
+        log(g, "reply", "اتنفذت.", pid)
+        after_card(g)
+        return
+
+    if k == "rebel" and ph == "respond" and g["holder"] != pid:
+        if me["rebellions"] <= 0:
+            raise ValueError("مفيش تمرد فاضل معاك.")
+        me["rebellions"] -= 1
+        n = REBEL_COST[g["wave"]]
+        picks = random.sample(C.APOLOGIES, min(n, len(C.APOLOGIES)))
+        g["rebel"] = {"by": pid, "cards": [text_of({"m": x[0], "f": x[1]}, me["g"]) for x in picks]}
+        g["phase"] = "apology"
+        log(g, "reply", "عصيان. التمن: اعتذار.", pid)
+        return
+
+    if k == "paid" and ph == "apology" and g["rebel"]["by"] == pid:
+        g["holder"] = other(g["holder"])
+        g["refusals"] = g.get("refusals", 0) + 1
+        g["flips"] = g.get("flips", 0) + 1
+        g["rebel"] = None
+        after_card(g)
+        return
+
+    if k == "force_submit" and ph in ("turn", "respond"):
+        if g["holder"] != pid:
+            raise ValueError("اللي ماسك بس هو اللي بيستخدم الخضوع الكامل.")
+        if g["submission_used"]:
+            raise ValueError("الخضوع الكامل اتستخدم خلاص.")
+        g["submission_used"] = True
+        g["current"] = {"id": "sub", "w": 4, "t": C.COL, "m": C.SUBMISSION["m"],
+                        "f": C.SUBMISSION["f"], "src": "bank"}
+        log(g, "card", text_of(g["current"], g["players"][other(pid)]["g"]), pid)
+        g["phase"] = "respond"
+        return
+
+    if k == "shadow_done" and ph == "shadow" and g["shadow"]["to"] == pid:
+        obey = bool(a.get("obey", True))
+        g["shadow"] = None
+        g["holder"] = other(g["holder"])
+        g["flips"] = g.get("flips", 0) + 1
+        if not obey:
+            g["refusals"] = g.get("refusals", 0) + 1
+            me["rebellions"] = max(0, me["rebellions"] - 1)
+        if g["shadow_ctx"] == "respond" and g.get("pending_card"):
+            g["current"] = g["pending_card"]
+            g["pending_card"] = None
+        after_card(g)
+        return
+
+    if k == "next" and ph == "after":
+        g["current"] = None
+        finish_turn(g)
+        return
+
+    if k == "gate" and ph == "gate":
+        up = bool(a.get("up"))
+        g["gate"][pid] = "up" if up else "stop"
+        if all(g["gate"]):
+            if g["gate"][0] == "up" and g["gate"][1] == "up" and g["wave"] < g["max_wave"]:
+                for p in g["players"]:
+                    p["rebellions"] += 1     # مكافأة الطلوع
+                start_wave(g, g["wave"] + 1)
+            else:
+                g["final"] = True
+                g["phase"] = "final_pick"
+                g["hand"] = draw(g, 1)
+                g["current"] = None
+        return
+
+    if k == "final_pick" and ph == "final_pick" and g["holder"] == pid:
+        if not g["hand"]:
+            g["deck"] = build_deck(g, g["wave"])
+            g["hand"] = draw(g, 1)
+        g["current"] = g["hand"][0]
+        log(g, "card", text_of(g["current"], g["players"][other(pid)]["g"]), pid)
+        g["phase"] = "respond"
+        return
+
+    if k == "write" and ph in ("turn", "respond", "after", "wave_start"):
+        txt = (a.get("text") or "").strip()[:220]
+        if not txt:
+            raise ValueError("اكتب حاجة.")
+        w = max(1, min(4, int(a.get("w") or g["wave"])))
+        card = {"id": "c%d" % (len(g["custom"]) + 1), "w": w, "t": a.get("t") or C.USE,
+                "m": txt, "f": txt, "src": "you", "by": pid}
+        g["custom"].append(card)
+        if w == g["wave"]:
+            g["deck"].insert(random.randint(0, len(g["deck"])), card)
+        return
+
+    if k == "shadow_write" and ph in ("turn", "respond", "after", "wave_start"):
+        txt = (a.get("text") or "").strip()[:220]
+        if not txt:
+            raise ValueError("اكتب حاجة.")
+        if me["shadow_used"] >= 1:
+            raise ValueError("بطاقة الظل بتاعتك اتلعبت الموجة دي.")
+        if g["shadow"]:
+            raise ValueError("في بطاقة ظل مستنية في النص.")
+        me["shadow_used"] += 1
+        g["shadow"] = {"by": pid, "to": other(pid), "text": txt}
+        return
+
+    if k == "rename" and ph in ("turn", "respond", "after", "wave_start", "shadow", "apology", "gate"):
+        if g["holder"] != pid:
+            raise ValueError("اللي ماسك بس هو اللي بيغيّر الاسم.")
+        nm = (a.get("name") or "").strip()[:20]
+        g["players"][other(pid)]["title"] = nm or None
+        log(g, "system", "الاسم اتغيّر: %s" % (nm or "رجع زي ما كان"))
+        return
+
+    if k == "card_del":
+        cid = a.get("id")
+        g["custom"] = [c for c in g["custom"] if c["id"] != cid]
+        g["deck"] = [c for c in g["deck"] if c["id"] != cid]
+        if cid and str(cid).startswith("b"):
+            g["hidden"].add(cid)
+            g["deck"] = [c for c in g["deck"] if c["id"] != cid]
+        return
+
+    if k == "card_edit":
+        cid, txt = a.get("id"), (a.get("text") or "").strip()[:220]
+        for c in g["custom"]:
+            if c["id"] == cid and txt:
+                c["m"] = c["f"] = txt
+        return
+
+    if k == "end_choice" and ph == "ending":
+        keep = bool(a.get("keep"))
+        if not keep:
+            log(g, "system", "اتمسح.")
+            g["wiped"] = True
+            g["phase"] = "deleted"
+            return "__wipe__"
+        g["ending"][pid] = "keep"
+        if all(x == "keep" for x in g["ending"]):
+            g["phase"] = "kept"
+            g["summary_file"] = write_summary(g)
+        return
+
+    raise ValueError("مش وقته.")
+
+
+def write_summary(g):
+    path = os.path.join(HERE, "pulse-summary-%s.txt" % g["code"])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("PULSE · %s\n" % g["code"])
+        f.write("الموجات: %s\n\n" % " ← ".join(w["name"] for w in C.WAVES[:g["wave"]]))
+        for e in g["log"]:
+            f.write("[%d] %s%s\n" % (e["w"], (e["who"] + ": ") if e["who"] else "", e["text"]))
+    return path
+
+
+def new_game(level, visual, name, gender):
+    return {
+        "code": new_code(), "created": time.time(),
+        "players": [{"name": name, "title": None, "g": gender, "token": new_token(),
+                     "rebellions": 2, "shadow_used": 0, "submitted": False,
+                     "sw_submitted": False, "safeword": None, "secrets": {}}],
+        "level": level, "max_wave": LEVELS.get(level, 3), "visual": bool(visual),
+        "phase": "lobby", "wave": 1, "holder": 0, "played": 0,
+        "deck": [], "hand": [], "current": None, "shadow": None, "rebel": None,
+        "custom": [], "session_cards": [], "overlap": None, "hidden": set(),
+        "gate": [None, None], "final": False, "flips": 0, "refusals": 0,
+        "submission_used": False, "after_until": 0,
+        "shadow_ctx": None, "pending_card": None,
+        "safeword": None, "sw_mismatch": False, "log": [],
+        "ending": [None, None], "ended_by": "", "end_reason": "", "wiped": False,
+    }
+
+
+# ---------- http ----------
+def find_player(g, token):
+    return next((i for i, p in enumerate(g["players"]) if p["token"] == token), None)
+
+
+class H(BaseHTTPRequestHandler):
+    """REST تحت /api/v1، بنفس الشكل: success / data / error{code,message}."""
+    server_version = "Pulse/3.0"
+
+    def log_message(self, *a):
+        pass
+
+    def ok(self, data, code=200):
+        self._send(code, {"success": True, "data": data})
+
+    def fail(self, code, err, msg):
+        self._send(code, {"success": False, "error": {"code": err, "message": msg}})
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False, default=list)
+        raw = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+
+    def _token(self, q):
+        return self.headers.get("X-Room-Token") or (q.get("token") or [""])[0]
+
+    def auth(self, code, q):
+        g = GAMES.get(code)
+        if not g:
+            self.fail(404, "room_not_found", "مفيش غرفة بالكود ده.")
+            return None, None
+        tok = self._token(q)
+        if not tok:
+            self.fail(401, "no_token", "مفيش توكن.")
+            return None, None
+        pid = find_player(g, tok)
+        if pid is None:
+            self.fail(403, "not_in_room", "إنت مش لاعب في الغرفة دي.")
+            return None, None
+        return g, pid
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        if u.path in ("/", "/index.html"):
+            try:
+                with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
+                    return self._send(200, f.read(), "text/html; charset=utf-8")
+            except FileNotFoundError:
+                return self.fail(404, "no_ui", "index.html مش موجود")
+        parts = [x for x in u.path.split("/") if x]
+        if parts[:3] == ["api", "v1", "rooms"] and len(parts) >= 4:
+            code = parts[3].upper()
+            with LOCK:
+                g, pid = self.auth(code, q)
+                if g is None:
+                    return
+                if len(parts) == 4:
+                    return self.ok({"room": view_for(g, pid)})
+                if parts[4] == "logs":
+                    return self.ok({"logs": g["log"]})
+                if parts[4] == "cards":
+                    w = g["wave"]
+                    return self.ok({"wave": w})
+                return self.fail(404, "no_route", "مفيش مسار كده.")
+        self.fail(404, "no_route", "مفيش مسار كده.")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_PATCH(self):
+        self.route("PATCH")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+    def route(self, method):
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        try:
+            b = self._body()
+        except Exception:
+            return self.fail(400, "bad_request", "الجسم مش JSON صالح.")
+        parts = [x for x in u.path.split("/") if x]
+
+        if method == "POST" and parts == ["api", "v1", "rooms"]:
+            if not b.get("ageOk"):
+                return self.fail(403, "age_required", "18+ مطلوب.")
+            with LOCK:
+                g = new_game(b.get("maxIntensity") or "mid", b.get("allowMedia"),
+                             (b.get("tempName") or "أنا").strip()[:20],
+                             "f" if b.get("gender") == "f" else "m")
+                GAMES[g["code"]] = g
+                save()
+                host = self.headers.get("Host") or "localhost:8099"
+                print("\n  غرفة %s\n  الرابط التاني: http://%s/?code=%s\n" % (g["code"], host, g["code"]))
+                return self.ok({"roomCode": g["code"], "token": g["players"][0]["token"],
+                                "joinUrl": "http://%s/?code=%s" % (host, g["code"]),
+                                "room": view_for(g, 0)}, 201)
+
+        if parts[:3] != ["api", "v1", "rooms"] or len(parts) < 4:
+            return self.fail(404, "no_route", "مفيش مسار كده.")
+
+        code = parts[3].upper()
+        rest = parts[4:]
+
+        if method == "POST" and rest == ["join"]:
+            if not b.get("ageOk"):
+                return self.fail(403, "age_required", "18+ مطلوب.")
+            with LOCK:
+                g = GAMES.get(code)
+                if not g:
+                    return self.fail(404, "room_not_found", "مفيش غرفة بالكود ده.")
+                if len(g["players"]) >= 2:
+                    return self.fail(409, "room_full", "الغرفة كاملة.")
+                g["players"].append({"name": (b.get("tempName") or "أنا").strip()[:20], "title": None,
+                                     "g": "f" if b.get("gender") == "f" else "m", "token": new_token(),
+                                     "rebellions": 2, "shadow_used": 0, "submitted": False,
+                                     "sw_submitted": False, "safeword": None, "secrets": {}})
+                g["phase"] = "safeword"
+                save()
+                return self.ok({"roomCode": code, "token": g["players"][1]["token"],
+                                "room": view_for(g, 1)}, 201)
+
+        with LOCK:
+            g, pid = self.auth(code, q)
+            if g is None:
+                return
+            try:
+                self.dispatch(method, g, pid, rest, b)
+            except Exception as e:
+                return self.fail(409, "invalid_state", str(e) or "مش وقته.")
+            save()
+
+    def dispatch(self, method, g, pid, rest, b):
+        def do(**kw):
+            r = act(g, pid, kw)
+            if r == "__wipe__":
+                wipe(g["code"])
+                return self.ok({"gone": True})
+            return self.ok({"room": view_for(g, pid)})
+
+        if not rest:
+            return self.ok({"room": view_for(g, pid)})
+
+        head = rest[0]
+        if head == "safe-word" and method == "POST":
+            return do(a="sw", word=b.get("word"))
+        if head == "harmony" and method == "POST":
+            return do(a="harmony", secrets={
+                "want": {"t": b.get("wantMost", ""), "chips": b.get("wantChips", [])},
+                "take": {"t": b.get("willing", ""), "chips": b.get("willingChips", [])},
+                "no": {"t": b.get("notWilling", ""), "chips": b.get("notWillingChips", [])}})
+        if head == "start" and method == "POST":
+            return do(a="begin")
+        if head == "wave" and method == "POST":
+            return do(a="wave_go")
+        if head == "wave" and method == "PATCH":
+            return do(a="gate", up=bool(b.get("upgrade")))
+        if head == "cards" and len(rest) == 1 and method == "POST":
+            return do(a="write", text=b.get("text"), w=b.get("wave"), t=b.get("type"))
+        if head == "cards" and len(rest) >= 2 and rest[1] == "play" and method == "POST":
+            return do(a="pick", i=b.get("index", 0))
+        if head == "cards" and len(rest) == 2 and method == "DELETE":
+            return do(a="card_del", id=rest[1])
+        if head == "cards" and len(rest) == 2 and method == "PATCH":
+            return do(a="card_edit", id=rest[1], text=b.get("text"))
+        if head == "shadow" and method == "POST":
+            return do(a="shadow_write", text=b.get("text"))
+        if head == "played-cards" and method == "POST":
+            st = b.get("status")
+            if g["phase"] == "shadow":
+                return do(a="shadow_done", obey=(st == "accepted"))
+            if st == "completed":
+                return do(a="paid")
+            if st == "accepted":
+                return do(a="obey")
+            if st == "rejected":
+                return do(a="rebel")
+        if head == "power" and len(rest) > 1:
+            if rest[1] == "rebel" and method == "POST":
+                return do(a="rebel")
+            if rest[1] == "name" and method == "PATCH":
+                return do(a="rename", name=b.get("displayName"))
+            if rest[1] == "force-submit" and method == "POST":
+                return do(a="force_submit")
+        if head == "players" and len(rest) == 2 and method == "PATCH":
+            if rest[1] == "me":
+                if b.get("tempName"):
+                    g["players"][pid]["name"] = str(b["tempName"]).strip()[:20]
+                return self.ok({"room": view_for(g, pid)})
+            if rest[1] == "other":
+                return do(a="rename", name=b.get("displayName"))
+        if head == "turn" and len(rest) == 2 and rest[1] == "next" and method == "POST":
+            return do(a="next")
+        if head == "final-card" and method == "POST":
+            return do(a="final_pick")
+        if head == "end" and method == "POST":
+            return do(a="kill", reason=b.get("reason"))
+        if head == "end-choice" and method == "POST":
+            return do(a="end_choice", keep=bool(b.get("keep")))
+        return self.fail(404, "no_route", "مفيش مسار كده.")
+
+
+def lan_ips():
+    ips = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.append(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def main():
+    port = 8099
+    if "--port" in sys.argv:
+        port = int(sys.argv[sys.argv.index("--port") + 1])
+    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+    print("\n  PULSE")
+    for ip in lan_ips():
+        print("  http://%s:%d" % (ip, port))
+    print("  الحالة: الرام + %s" % STATE_FILE)
+    print("  Ctrl+C عشان تقفل\n")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n  باي.")
+
+
+if __name__ == "__main__":
+    main()

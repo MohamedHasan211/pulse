@@ -2,6 +2,10 @@
 pulse-state.json
 sallama/pulse-state.json
 
+# ملخّص الجلسة اللي بيتكتب على الجهاز لما الجلسة تخلص
+pulse-summary-*.txt
+sallama/pulse-summary-*.txt
+
 # الصور اللي بتترفع في الجلسة
 media/
 sallama/media/

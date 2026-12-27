@@ -38,7 +38,7 @@ LEVELS = {"light": 2, "mid": 3, "heavy": 4}
 LEVEL_AR = {"light": "خفيف", "mid": "متوسط", "heavy": "عنيف"}
 MEDIA_DIR = os.path.join(HERE, "media")
 PUBLIC = {"url": None, "proc": None}
-CF_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-%s"
+CF_URL = os.environ.get("PULSE_CF_URL") or "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-%s"
 
 
 # ---------- helpers ----------
@@ -903,53 +903,137 @@ class H(BaseHTTPRequestHandler):
         return self.fail(404, "no_route", "مفيش مسار كده.")
 
 
-def cf_binary():
+_AR_OK = None
+
+
+def ar_ok():
+    global _AR_OK
+    if _AR_OK is None:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            "\u0639".encode(enc)
+            _AR_OK = True
+        except Exception:
+            _AR_OK = False
+    return _AR_OK
+
+
+def say(en, ar=None):
+    lines = [en]
+    if ar and ar_ok():
+        lines.append("      " + ar)
+    for ln in lines:
+        try:
+            print(ln, flush=True)
+        except Exception:
+            try:
+                print(ln.encode("ascii", "replace").decode("ascii"), flush=True)
+            except Exception:
+                pass
+
+
+def cf_platform():
+    if os.name == "nt":
+        return "windows-amd64.exe"
+    mach = os.uname().machine
+    if os.uname().sysname.lower() == "darwin":
+        return "darwin-arm64" if mach in ("arm64", "aarch64") else "darwin-amd64"
+    return "linux-arm64" if mach in ("arm64", "aarch64") else "linux-amd64"
+
+
+def download_cf(dest, plat):
+    url = CF_URL % plat if "%s" in CF_URL else CF_URL
+    res = {"ok": False, "err": None}
+
+    def work():
+        try:
+            urllib.request.urlretrieve(url, dest)
+            res["ok"] = True
+        except Exception as e:
+            res["err"] = e
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t0 = time.time()
+    while t.is_alive():
+        time.sleep(5)
+        if t.is_alive():
+            n = int(time.time() - t0)
+            say("      ... downloading (%ds)" % n, "... بنزّل (%d ثانية)" % n)
+    t.join(1)
+    return res["ok"], res["err"]
+
+
+def ensure_cf():
     name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
     local = os.path.join(HERE, "bin", name)
     if os.path.exists(local):
-        return local
+        say("      cloudflared is already installed here.", "cloudflared متسطّب خلاص.")
+        return local, None
     if shutil.which("cloudflared"):
-        return shutil.which("cloudflared")
-    if os.name == "nt":
-        plat = "windows-amd64.exe"
-    else:
-        mach = os.uname().machine
-        if os.uname().sysname.lower() == "darwin":
-            plat = "darwin-arm64" if mach in ("arm64", "aarch64") else "darwin-amd64"
-        else:
-            plat = "linux-arm64" if mach in ("arm64", "aarch64") else "linux-amd64"
-    os.makedirs(os.path.dirname(local), exist_ok=True)
-    print("  بنزّل cloudflared أول مرة...", flush=True)
+        say("      Using cloudflared from PATH.")
+        return shutil.which("cloudflared"), None
+    plat = cf_platform()
+    say("      Downloading cloudflared, about 40 MB. This happens once, not every time.",
+        "بننزّل cloudflared، حوالي ٤٠ ميجا. المرة دي بس.")
+    say("      From: github.com/cloudflare/cloudflared/releases")
     try:
-        urllib.request.urlretrieve(CF_URL % plat, local)
+        os.makedirs(os.path.dirname(local), exist_ok=True)
     except Exception as e:
-        print("  !! مش قادر أنزّل cloudflared:", e, flush=True)
-        return None
+        return None, "cannot create the bin folder: %s" % e
+    ok, err = download_cf(local, plat)
+    if not ok:
+        try:
+            if os.path.exists(local):
+                os.remove(local)
+        except Exception:
+            pass
+        return None, err
     if os.name != "nt":
-        os.chmod(local, 0o755)
-    return local
+        try:
+            os.chmod(local, 0o755)
+        except Exception:
+            pass
+    say("      Downloaded.", "خلص التحميل.")
+    return local, None
 
 
-def tunnel_once(port):
-    cf = cf_binary()
+def tunnel_start(port, timeout=45):
+    cf, err = ensure_cf()
     if not cf:
-        return None
+        return None, "download failed: %s" % err
+    say("      Starting the tunnel...", "بشغّل النفق...")
     try:
         pr = subprocess.Popen([cf, "tunnel", "--url", "http://127.0.0.1:%d" % port,
                                "--no-autoupdate"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                              text=True, bufsize=1)
+                              text=True, bufsize=1, errors="replace")
     except Exception as e:
-        print("  !! النفق ما اشتغلش:", e, flush=True)
-        return None
+        return None, "cloudflared did not start: %s" % e
     PUBLIC["proc"] = pr
-    for line in pr.stderr:
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
-        if m:
-            PUBLIC["url"] = m.group(0)
-            print("\n  الرابط العام (بيشتغل من أي مكان):\n  %s\n" % PUBLIC["url"], flush=True)
-            break
-    return pr
+
+    def reader():
+        try:
+            for line in pr.stderr:
+                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
+                if m and not PUBLIC["url"]:
+                    PUBLIC["url"] = m.group(0)
+        except Exception:
+            pass
+
+    threading.Thread(target=reader, daemon=True).start()
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if PUBLIC["url"]:
+            return pr, None
+        if pr.poll() is not None:
+            return None, "cloudflared exited with code %s" % pr.returncode
+        if int(time.time() - t0) in (10, 20, 30, 40):
+            say("      ... waiting for the public link (%ds)" % int(time.time() - t0),
+                "... مستني الرابط العام (%d ثانية)" % int(time.time() - t0))
+            time.sleep(1)
+        time.sleep(0.3)
+    return pr, "no public link after %ds" % timeout
 
 
 def tunnel_watchdog(port):
@@ -957,8 +1041,14 @@ def tunnel_watchdog(port):
         pr = PUBLIC.get("proc")
         if pr is None or pr.poll() is not None:
             PUBLIC["url"] = None
-            print("  النفق وقع. بشغّله تاني...", flush=True)
-            tunnel_once(port)
+            say("")
+            say("  !! The tunnel dropped. Restarting it...", "النفق وقع. برجّعه...")
+            pr2, err = tunnel_start(port, timeout=45)
+            if pr2 and PUBLIC["url"]:
+                say("  >>> NEW PUBLIC URL: " + PUBLIC["url"])
+            else:
+                say("  !! Could not restore the tunnel: %s" % err)
+                say("  !! The wifi link above still works. Restart the program to try again.")
         time.sleep(5)
 
 
@@ -984,26 +1074,60 @@ def main():
     port = 8099
     if "--port" in sys.argv:
         port = int(sys.argv[sys.argv.index("--port") + 1])
+
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
-    print("\n  PULSE")
+
+    say("")
+    say("  ==================================================")
+    say("   P U L S E")
+    say("  ==================================================")
+    say("")
+    say("[1/3] Server started.", "السيرفر اشتغل.")
+    say("[2/3] Same wifi:", "نفس الواي فاي:")
     for ip in lan_ips():
-        print("  http://%s:%d" % (ip, port))
+        say("      http://%s:%d" % (ip, port))
+    say("")
+
     if "--no-tunnel" not in sys.argv:
-        threading.Thread(target=tunnel_watchdog, args=(port,), daemon=True).start()
-        for _ in range(60):
-            if PUBLIC["url"]:
-                break
-            time.sleep(0.25)
-    if PUBLIC["url"]:
-        print("  من أي مكان: %s   (الرابط لوحده مش كفاية، الكود مطلوب)" % PUBLIC["url"])
+        say("[3/3] Public link, so a phone on mobile data can reach this computer.",
+            "رابط عام، عشان موبايل على الداتا يوصل للجهاز ده.")
+        pr, err = tunnel_start(port)
+        if PUBLIC["url"]:
+            say("")
+            say("  >>> PUBLIC URL (works from anywhere):")
+            say("  >>> " + PUBLIC["url"])
+            say("      Anyone with this link AND the 4-letter code can get in.",
+                "أي حد معاه الرابط والكود يقدر يدخل.")
+            say("")
+            threading.Thread(target=tunnel_watchdog, args=(port,), daemon=True).start()
+        else:
+            say("")
+            say("  !! THE TUNNEL DID NOT COME UP.", "النفق ماجاش.")
+            say("  !! Step that failed: %s" % err)
+            e = str(err)
+            if "download" in e:
+                say("  !! No internet, or GitHub is blocked. The game still works on")
+                say("  !! your wifi with the link above. Run it again to retry the download.")
+            elif "exited" in e:
+                say("  !! cloudflared is installed but closed itself. Usually a network")
+                say("  !! or firewall block. The wifi link above still works.")
+            else:
+                say("  !! cloudflared is running but Cloudflare did not give a link in time.")
+                say("  !! The wifi link above still works. Run it again to retry.")
+            say("")
     else:
-        print("  من غير نفق (محلي بس). شغّله من غير --no-tunnel عشان يفتح نفق.")
-    print("  الحالة: الرام + %s" % STATE_FILE)
-    print("  Ctrl+C عشان تقفل\n")
+        say("[3/3] Tunnel skipped (--no-tunnel). Wifi only.")
+        say("")
+
+    say("  --------------------------------------------------")
+    say("  State: RAM + %s" % STATE_FILE)
+    say("  Stop with Ctrl+C", "اقفل بـ Ctrl+C")
+    say("  --------------------------------------------------")
+    say("")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\n  باي.")
+        say("  bye.")
 
 
 if __name__ == "__main__":

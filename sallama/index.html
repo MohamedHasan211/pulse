@@ -181,6 +181,8 @@
   }
 
   function applyView(v){
+    if(v.other_gone && v.screen !== 'ending' && v.screen !== 'kept'){ v = Object.assign({}, v, {screen:'abandon'}); }
+    else if(v.other_away && v.screen !== 'ending' && v.screen !== 'kept'){ v = Object.assign({}, v, {screen:'away'}); }
     var k = v.screen+'|'+(v.wave||0)+'|'+(v.played||0)+'|'+(v.i_hold?'h':'r')+'|'+(v.card?v.card.text:'');
     var sig = JSON.stringify(v);
     if(k !== S.key){ S.sel = null; S.key = k; }
@@ -189,6 +191,19 @@
     if(sig === S.sig) return;        // نفس الحالة: مفيش داعي نعيد الرسم
     S.sig = sig;
     render();
+  }
+
+  var awayTimer = null;
+  function startAway(v){
+    if(awayTimer) clearInterval(awayTimer);
+    var left = v.away_left || 0;
+    function paint(){
+      var el = $('aw'); if(!el) return;
+      var m = Math.floor(Math.max(0,left)/60), sec = Math.max(0,left)%60;
+      el.textContent = m + ':' + (sec<10?'0':'') + sec;
+    }
+    paint();
+    awayTimer = setInterval(function(){ left--; paint(); if(left < -1 && awayTimer){ clearInterval(awayTimer); awayTimer=null; } }, 1000);
   }
 
   function startTimer(left){
@@ -201,12 +216,26 @@
     },1000);
   }
 
+  function tryRejoin(cb){
+    var nm = localStorage.getItem('pl.name.' + S.code) || S.name;
+    if(!S.code || !nm){ if(cb) cb(false); return; }
+    api('POST','/rooms/'+S.code+'/rejoin',{tempName:nm, ageOk:true}, 'none').then(function(r){
+      if(r.j && r.j.success){
+        S.token = r.j.data.token;
+        localStorage.setItem('pl.tok.'+S.code, S.token);
+        S.ver = undefined; applyView(r.j.data.room); startPoll();
+        if(cb) cb(true);
+      } else { if(cb) cb(false); }
+    }).catch(function(){ if(cb) cb(false); });
+  }
+
   var looping = false;
   function poll(){
     if(!S.code || !S.token || S.gone || !looping) return;
     var since = (S.ver===undefined) ? -1 : S.ver;
     api('GET','/rooms/'+S.code+'/wait?since='+since+'&timeout=20').then(function(r){
-      if(r.status===404 || r.status===403){ gone(); return; }
+      if(r.status===403){ tryRejoin(); return; }
+      if(r.status===404){ gone(); return; }
       if(r.j && r.j.success){
         S.ver = r.j.data.ver;
         if(r.j.data.room) applyView(r.j.data.room);
@@ -214,7 +243,13 @@
       if(looping) setTimeout(poll, 100);
     }).catch(function(){ if(looping) setTimeout(poll, 2500); });
   }
-  function startPoll(){ looping = true; poll(); }
+  function startPoll(){
+    looping = true; poll();
+    if(!S.hb) S.hb = setInterval(function(){
+      if(S.token && !S.gone)
+        api('POST','/rooms/'+S.code+'/heartbeat',{});
+    }, 10000);
+  }
 
   function act(body){
     if(S.busy) return;
@@ -247,9 +282,34 @@
   function mediaStrip(v){
     if(!v || !v.media || !v.media.length) return '';
     var m = v.media[v.media.length-1];
-    return '<div style="text-align:center"><img src="/api/v1/rooms/'+esc(v.code)+'/media/'+esc(m.id)+
-      '?token='+encodeURIComponent(S.token)+'" style="max-width:100%;max-height:190px;border-radius:14px;'+
-      'border:1px solid var(--line)" alt=""></div>';
+    var src = '/api/v1/rooms/'+esc(v.code)+'/media/'+esc(m.id)+'?token='+encodeURIComponent(S.token);
+    var el;
+    if(m.kind === 'audio'){
+      el = '<audio controls src="'+src+'" style="width:100%"></audio>';
+    } else if(m.kind === 'video'){
+      el = '<video controls src="'+src+'" style="max-width:100%;max-height:220px;border-radius:14px"></video>';
+    } else {
+      el = '<img src="'+src+'" style="max-width:100%;max-height:190px;border-radius:14px;'+
+           'border:1px solid var(--line)" alt="">';
+    }
+    return '<div style="text-align:center">'+el+'</div>';
+  }
+
+  function awayScreen(v){
+    return '<div class="main"><div class="hero"><h1>PULSE</h1>'+
+      '<p>'+esc(v.other.name)+' مش موجود دلوقتي.<br>الجلسة واقفة مستنياكوا ترجعوا.</p></div>'+
+      '<div class="timer"><div class="num" id="aw">--:--</div><div class="cap">باقي</div></div>'+
+      '<div class="note">لو قفل التاب أو النت قطع، يفتح نفس الرابط ويكتب نفس الاسم، وهيرجع مكانه بنفس الدور.</div>'+
+      '</div>';
+  }
+
+  function abandonScreen(v){
+    return '<div class="main"><div class="hero"><h1>PULSE</h1>'+
+      '<p>'+esc(v.other.name)+' مارجعش.<br>عشر دقايق خلصوا.</p></div>'+
+      '<div class="card sm" style="font-family:var(--sans);font-size:13.5px;line-height:1.9;color:var(--ink)">'+
+      'تقدر تقفل الغرفة، أو تكمّل لوحدك من غير ما حد يشارك.</div>'+
+      '<button class="btn" data-act="abandon" data-choice="close">اقفل الغرفة</button>'+
+      '<button class="btn ghost" data-act="abandon" data-choice="solo">كمّل لوحدي</button></div>';
   }
 
   function titleBadge(v){
@@ -330,6 +390,8 @@
     var pregame = (s === 'safeword' || s === 'reveal' || s === 'ending' || s === 'kept');
     var head = chrome(v) + (pregame ? '' :
       '<div class="whead"><h2>'+esc(v.wave_name)+'</h2><p>'+esc(v.wave_line)+'</p></div>');
+    if(s === 'away'){ app.innerHTML = head + awayScreen(v); startAway(v); return; }
+    if(s === 'abandon'){ app.innerHTML = head + abandonScreen(v); return; }
     var body='', foot='';
 
     if(s === 'safeword'){
@@ -363,23 +425,25 @@
         body = '<div class="ctype">اختار البطاقة اللي هتلعبها</div>';
         v.hand.forEach(function(c,i){
           body += '<button class="opt'+(S.sel===i?' sel':'')+'" data-act="sel" data-i="'+i+'">'+
-                  '<span class="tag">'+esc(c.t)+(c.src==='harmony'?' · تناغم':(c.src==='you'?' · منكم':(c.src==='him'?' · منه':'')))+'</span>'+
+                  '<span class="tag">'+esc(c.t)+(c.tag==='remote'?' · عن بُعد':(c.tag==='voice'?' · صوت':''))+(c.src==='harmony'?' · تناغم':(c.src==='you'?' · منكم':(c.src==='him'?' · منه':'')))+'</span>'+
                   esc(c.text)+'</button>';
         });
         foot = '<button class="btn" data-act="confirm"'+(S.sel===null?' disabled':'')+'>العبها</button>'+
                '<div class="row"><button class="btn soft" data-act="write">اكتب بطاقة</button>'+
                '<button class="btn soft" data-act="shadow">بطاقة الظل</button></div>'+
-               (v.visual?'<button class="btn soft" data-act="media">ابعت صورة</button>':'');
+               (v.visual?'<div class="row"><button class="btn soft" data-act="media">صورة</button>'+
+                 '<button class="btn soft" data-act="voice">تسجيل صوتي</button></div>':'');
       } else {
         body = '<div class="wait"><span class="pulse"></span>'+esc(v.wait)+'</div>';
         foot = '<div class="row"><button class="btn soft" data-act="write">اكتب بطاقة</button>'+
                '<button class="btn soft" data-act="shadow">بطاقة الظل</button></div>'+
-               (v.visual?'<button class="btn soft" data-act="media">ابعت صورة</button>':'');
+               (v.visual?'<div class="row"><button class="btn soft" data-act="media">صورة</button>'+
+                 '<button class="btn soft" data-act="voice">تسجيل صوتي</button></div>':'');
       }
     }
 
     else if(s === 'respond'){
-      body = '<div class="ctype">'+esc(v.card.t)+'</div><div class="card">'+esc(v.card.text)+'</div>';
+      body = '<div class="ctype">'+esc(v.card.t)+(v.card.tag==='remote'?' · عن بُعد':(v.card.tag==='voice'?' · صوت':''))+'</div><div class="card">'+esc(v.card.text)+'</div>';
       if(v.i_respond){
         body += '<div class="note">العصيان بيقلب الوضع لصالحك، بس بتدفع اعتذار حقير الأول ('+
                 v.rebel_cost+(v.rebel_cost>1?' أوامر':' أمر')+'). معاك '+v.me.rebellions+' تمرد.</div>';
@@ -509,7 +573,7 @@
   function lobby(v){
     if(!S.ageOk) return shell(ageGate());
     if(v && v.joined && v.joined.length === 1 && (S.host || S.token)) return shell(waitingScreen(v));
-    if(S.full) return shell(fullScreen());
+    if(S.full) return shell(joinForm());
     if(S.create) return shell(createForm());
     return shell(joinForm());
   }
@@ -540,7 +604,7 @@
 
   function joinForm(){
     return '<div class="main">'+
-      '<div class="hero"><h1>PULSE</h1><p>الكود واسمك، وبعدها إنت جوه.</p></div>'+
+      '<div class="hero"><h1>PULSE</h1><p>'+((S.full)?'الغرفة كاملة. لو إنت واحد منهم، اكتب نفس اسمك وهترجع مكانك.':'الكود واسمك، وبعدها إنت جوه.')+'</p></div>'+
       '<div><div class="lbl">الكود</div><input type="text" id="cd" autocapitalize="characters" '+
         'autocomplete="off" spellcheck="false" maxlength="6" placeholder="٤ حروف" value="'+esc(S.code||'')+'"></div>'+
       '<input type="text" id="nm" placeholder="اسمك" value="'+esc(S.name)+'" autocomplete="off" autofocus>'+
@@ -591,6 +655,11 @@
 
     var a = t.getAttribute('data-act');
     if(a==='age'){ S.ageOk = true; render(); return; }
+    if(a==='abandon'){
+      api('POST','/rooms/'+S.code+'/abandon',{choice:t.getAttribute('data-choice')})
+        .then(function(r){ if(r.j && r.j.success) applyView(r.j.data.room); });
+      return;
+    }
     if(a==='create'){ S.create = true; S.err=''; render(); return; }
     if(a==='backjoin'){ S.create = false; S.full = false; S.err=''; render(); return; }
     if(a==='rules'){ S.modal='rules'; render(); return; }
@@ -600,9 +669,9 @@
     if(a==='kill'){ S.modal='kill'; render(); return; }
     if(a==='kill_yes'){ S.modal=null; act({a:'kill'}); return; }
     if(a==='write'){ S.modal='write'; S.wv = S.view?S.view.wave:1; render(); return; }
-    if(a==='media'){
+    if(a==='media' || a==='voice'){
       var inp = document.createElement('input');
-      inp.type='file'; inp.accept='image/*';
+      inp.type='file'; inp.accept = (a==='voice') ? 'audio/*' : 'image/*';
       inp.onchange = function(){
         var f = inp.files && inp.files[0]; if(!f) return;
         var rd = new FileReader();
@@ -641,6 +710,7 @@
         S.code=d.roomCode; S.token=d.token; S.joinUrl=d.joinUrl; S.host=true; S.create=false;
         localStorage.setItem('pl.code',S.code);
         localStorage.setItem('pl.host.'+S.code,'1');
+        localStorage.setItem('pl.name.'+S.code, S.name);
         localStorage.setItem('pl.tok.'+S.code,S.token);
         S.ver = undefined; applyView(d.room); startPoll();
       });
@@ -651,10 +721,14 @@
       api('POST','/rooms/'+S.code+'/join',{tempName:S.name, gender:S.g, ageOk:S.ageOk}, 'none')
       .then(function(r){
         if(!r.j.success){
-          if(r.j.error.code==='room_full'){ S.full=true; render(); return; }
+          if(r.j.error.code==='room_full'){
+            tryRejoin(function(ok){ if(!ok){ S.full=true; S.err='الغرفة كاملة، والاسم ده مش فيها.'; render(); } });
+            return;
+          }
           S.err=r.j.error.message; render(); return;
         }
         S.token=r.j.data.token; localStorage.setItem('pl.tok.'+S.code,S.token);
+        localStorage.setItem('pl.name.'+S.code, S.name);
         S.ver = undefined; applyView(r.j.data.room); startPoll();
       }).catch(function(e){ S.err = 'JOIN FAIL: ' + (e && e.message ? e.message : e); render(); });
       return;
@@ -701,13 +775,19 @@
       S.token = token;
       api('GET','/rooms/'+code, undefined, token)
         .then(function(r){
-          if(r.status===404 || r.status===403){ gone(); return; }
+          if(r.status===403){ tryRejoin(); return; }
+      if(r.status===404){ gone(); return; }
           if(r.j && r.j.success && r.j.data.room){ applyView(r.j.data.room); startPoll(); }
           else render();
         })
         .catch(function(){ render(); });
     } else {
       S.host = (code && localStorage.getItem('pl.host.' + code) === '1') || false;
+      if(code && localStorage.getItem('pl.name.' + code) && !S.host){
+        S.name = localStorage.getItem('pl.name.' + code);
+        tryRejoin(function(ok){ if(!ok) render(); });
+        return;
+      }
       if(code){
         api('GET','/rooms/'+code+'/status').then(function(r){
           if(r.j && r.j.success && r.j.data.full){ S.full = true; }

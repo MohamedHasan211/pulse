@@ -36,6 +36,8 @@ HOLD = {1: 20, 2: 25, 3: 30, 4: 40}
 REBEL_COST = {1: 1, 2: 1, 3: 2, 4: 2}
 LEVELS = {"light": 2, "mid": 3, "heavy": 4}
 LEVEL_AR = {"light": "خفيف", "mid": "متوسط", "heavy": "عنيف"}
+AWAY_SECONDS = int(os.environ.get("PULSE_AWAY_SECONDS", "25"))   # سكوت = بعيد
+GONE_SECONDS = int(os.environ.get("PULSE_GONE_SECONDS", "600"))  # ١٠ دقايق = خلاص
 MEDIA_DIR = os.path.join(HERE, "media")
 PUBLIC = {"url": None, "proc": None}
 CF_URL = os.environ.get("PULSE_CF_URL") or "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-%s"
@@ -68,7 +70,7 @@ def seed_bank():
     global _seeded
     if _seeded:
         return
-    for i, row in enumerate(C.CARDS + C.HIS_CARDS):
+    for i, row in enumerate(C.CARDS + C.HIS_CARDS + [(a, b, c, d) for (a, b, c, d, *_) in C.HIS_CARDS_2 + C.REMOTE]):
         w, t, m, f = row
         DB["cards"]["bank:%d" % i] = {"id": "bank:%d" % i, "room_id": None, "created_by": None,
                                       "type": t, "wave": w, "intensity": w,
@@ -187,8 +189,25 @@ def text_of(card, gender):
 def build_deck(g, w):
     pool = [bank_card(i, r) for i, r in enumerate(C.CARDS)
             if r[0] == w and ("b%d" % i) not in g["hidden"]]
-    pool += [{"id": "h%d" % i, "w": r[0], "t": r[1], "m": r[2], "f": r[3] or r[2], "src": "him"}
+    pool += [{"id": "h%d" % i, "w": r[0], "t": r[1], "m": r[2], "f": r[3] or r[2],
+              "src": "him", "tag": None}
              for i, r in enumerate(C.HIS_CARDS) if r[0] == w and ("h%d" % i) not in g["hidden"]]
+    for i, r in enumerate(C.HIS_CARDS_2):
+        tag = r[4] if len(r) > 4 else None
+        if r[0] != w or ("h2%d" % i) in g["hidden"]:
+            continue
+        if tag == "voice" and not g.get("visual"):
+            continue
+        pool.append({"id": "h2%d" % i, "w": r[0], "t": r[1], "m": r[2], "f": r[3] or r[2],
+                     "src": "him", "tag": tag})
+    for i, r in enumerate(C.REMOTE):
+        tag = r[4] if len(r) > 4 else None
+        if r[0] != w or ("r%d" % i) in g["hidden"]:
+            continue
+        if tag == "voice" and not g.get("visual"):
+            continue
+        pool.append({"id": "r%d" % i, "w": r[0], "t": r[1], "m": r[2], "f": r[3] or r[2],
+                     "src": "remote", "tag": tag})
     pool += [c for c in g["session_cards"] if c["w"] == w]
     pool += [c for c in g["custom"] if c["w"] == w]
     random.shuffle(pool)
@@ -264,6 +283,11 @@ def view_for(g, pid):
         "safeword": g.get("safeword"),
         "log": [{"w": e["w"], "k": e["k"], "who": e["who"], "text": e["text"]} for e in g["log"]],
         "final": g["final"],
+        "other_away": (not oth.get("connected", True)) and not oth.get("gone"),
+        "other_gone": bool(oth.get("gone")),
+        "away_left": int(max(0, GONE_SECONDS - (time.time() - oth["away_since"]))) if oth.get("away_since") else GONE_SECONDS,
+        "solo": bool(g.get("solo")),
+        "i_am_here": True,
         "media": [{"id": m["id"], "at": m["at"], "kind": m.get("kind", "photo")} for m in g.get("media", [])],
         "titles": C.TITLES_F if oth["g"] == "f" else C.TITLES_M,
     }
@@ -292,14 +316,16 @@ def view_for(g, pid):
         v["screen"] = "turn"
         if g["holder"] == pid:
             v["hand"] = [{"i": i, "t": C.TYPE_AR.get(c["t"], c["t"]),
-                          "text": text_of(c, oth["g"]), "src": c["src"]} for i, c in enumerate(g["hand"])]
+                          "text": text_of(c, oth["g"]), "src": c["src"],
+                          "tag": c.get("tag")} for i, c in enumerate(g["hand"])]
         else:
             v["wait"] = "%s بيختار البطاقة." % oth["name"]
 
     elif ph == "respond":
         c = g["current"]
         v["screen"] = "respond"
-        v["card"] = {"t": C.TYPE_AR.get(c["t"], c["t"]), "text": text_of(c, me["g"]), "src": c["src"]}
+        v["card"] = {"t": C.TYPE_AR.get(c["t"], c["t"]), "text": text_of(c, me["g"]),
+                     "src": c["src"], "tag": c.get("tag")}
         v["rebel_cost"] = REBEL_COST[g["wave"]]
         v["can_rebel"] = me["rebellions"] > 0
         v["i_respond"] = g["holder"] != pid
@@ -409,6 +435,7 @@ def finish_turn(g):
 
 def act(g, pid, a):
     k = a.get("a")
+    solo = bool(g.get("solo"))
     ph = g["phase"]
     me = g["players"][pid]
 
@@ -451,7 +478,7 @@ def act(g, pid, a):
         begin_turn(g)
         return
 
-    if k == "pick" and ph == "turn" and g["holder"] == pid:
+    if k == "pick" and ph == "turn" and (g["holder"] == pid or solo):
         i = int(a.get("i", 0))
         if i < 0 or i >= len(g["hand"]):
             raise ValueError("مفيش بطاقة كده.")
@@ -468,12 +495,12 @@ def act(g, pid, a):
         g["phase"] = "respond"
         return
 
-    if k == "obey" and ph == "respond" and g["holder"] != pid:
+    if k == "obey" and ph == "respond" and (g["holder"] != pid or solo):
         log(g, "reply", "اتنفذت.", pid)
         after_card(g)
         return
 
-    if k == "rebel" and ph == "respond" and g["holder"] != pid:
+    if k == "rebel" and ph == "respond" and (g["holder"] != pid or solo):
         if me["rebellions"] <= 0:
             raise ValueError("مفيش تمرد فاضل معاك.")
         me["rebellions"] -= 1
@@ -484,7 +511,7 @@ def act(g, pid, a):
         log(g, "reply", "عصيان. التمن: اعتذار.", pid)
         return
 
-    if k == "paid" and ph == "apology" and g["rebel"]["by"] == pid:
+    if k == "paid" and ph == "apology" and (g["rebel"]["by"] == pid or solo):
         g["holder"] = other(g["holder"])
         g["refusals"] = g.get("refusals", 0) + 1
         g["flips"] = g.get("flips", 0) + 1
@@ -493,7 +520,7 @@ def act(g, pid, a):
         return
 
     if k == "force_submit" and ph in ("turn", "respond"):
-        if g["holder"] != pid:
+        if g["holder"] != pid and not solo:
             raise ValueError("اللي ماسك بس هو اللي بيستخدم الخضوع الكامل.")
         if g["submission_used"]:
             raise ValueError("الخضوع الكامل اتستخدم خلاص.")
@@ -504,7 +531,7 @@ def act(g, pid, a):
         g["phase"] = "respond"
         return
 
-    if k == "shadow_done" and ph == "shadow" and g["shadow"]["to"] == pid:
+    if k == "shadow_done" and ph == "shadow" and (g["shadow"]["to"] == pid or solo):
         obey = bool(a.get("obey", True))
         g["shadow"] = None
         g["holder"] = other(g["holder"])
@@ -538,7 +565,7 @@ def act(g, pid, a):
                 g["current"] = None
         return
 
-    if k == "final_pick" and ph == "final_pick" and g["holder"] == pid:
+    if k == "final_pick" and ph == "final_pick" and (g["holder"] == pid or solo):
         if not g["hand"]:
             g["deck"] = build_deck(g, g["wave"])
             g["hand"] = draw(g, 1)
@@ -572,7 +599,7 @@ def act(g, pid, a):
         return
 
     if k == "rename" and ph in ("turn", "respond", "after", "wave_start", "shadow", "apology", "gate"):
-        if g["holder"] != pid:
+        if g["holder"] != pid and not solo:
             raise ValueError("اللي ماسك بس هو اللي بيغيّر الاسم.")
         nm = (a.get("name") or "").strip()[:20]
         g["players"][other(pid)]["title"] = nm or None
@@ -621,12 +648,51 @@ def write_summary(g):
     return path
 
 
+def new_player(name, gender):
+    return {"name": (name or "أنا").strip()[:20], "title": None,
+            "g": "f" if gender == "f" else "m", "token": new_token(),
+            "rebellions": 2, "shadow_used": 0, "submitted": False,
+            "sw_submitted": False, "safeword": None, "secrets": {},
+            "connected": True, "last_seen": time.time(), "away_since": None,
+            "gone": False, "tabs": 1}
+
+
+def touch(p):
+    p["last_seen"] = time.time()
+    p["connected"] = True
+    p["away_since"] = None
+
+
+def seat_by_name(g, name):
+    n = (name or "").strip().lower()
+    for i, p in enumerate(g["players"]):
+        if p["name"].strip().lower() == n:
+            return i
+    return None
+
+
+def presence_sweep():
+    """السكوت = بعيد. عشر دقايق = خلاص."""
+    while True:
+        now = time.time()
+        with LOCK:
+            for g in GAMES.values():
+                for p in g["players"]:
+                    if p.get("gone"):
+                        continue
+                    if p["connected"] and now - p["last_seen"] > AWAY_SECONDS:
+                        p["connected"] = False
+                        p["away_since"] = now
+                    elif (not p["connected"]) and p.get("away_since") and \
+                            now - p["away_since"] > GONE_SECONDS:
+                        p["gone"] = True
+        time.sleep(3)
+
+
 def new_game(level, visual, name, gender):
     return {
         "code": new_code(), "created": time.time(),
-        "players": [{"name": name, "title": None, "g": gender, "token": new_token(),
-                     "rebellions": 2, "shadow_used": 0, "submitted": False,
-                     "sw_submitted": False, "safeword": None, "secrets": {}}],
+        "players": [new_player(name, gender)],
         "level": level, "max_wave": LEVELS.get(level, 3), "visual": bool(visual),
         "phase": "lobby", "wave": 1, "holder": 0, "played": 0,
         "deck": [], "hand": [], "current": None, "shadow": None, "rebel": None,
@@ -743,8 +809,11 @@ class H(BaseHTTPRequestHandler):
                         fp = os.path.join(MEDIA_DIR, mid + "." + m["ext"])
                         if os.path.exists(fp):
                             with open(fp, "rb") as f:
-                                return self._send(200, f.read(),
-                                                  "image/%s" % ("jpeg" if m["ext"] == "jpg" else m["ext"]))
+                                ct = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+                                      "weba": "audio/webm", "m4a": "audio/mp4", "mp3": "audio/mpeg",
+                                      "ogg": "audio/ogg", "mp4": "video/mp4",
+                                      "webm": "video/webm"}.get(m["ext"], "application/octet-stream")
+                                return self._send(200, f.read(), ct)
                 return self.fail(404, "no_media", "الصورة مش موجودة.")
             if parts[4] == "logs":
                 return self.ok({"logs": g["log"]})
@@ -792,6 +861,48 @@ class H(BaseHTTPRequestHandler):
         code = parts[3].upper()
         rest = parts[4:]
 
+        if method == "POST" and rest == ["rejoin"]:
+            if not b.get("ageOk"):
+                return self.fail(403, "age_required", "18+ مطلوب.")
+            with LOCK:
+                g = GAMES.get(code)
+                if not g:
+                    return self.fail(404, "room_not_found", "مفيش غرفة بالكود ده.")
+                idx = seat_by_name(g, b.get("tempName"))
+                if idx is None:
+                    return self.fail(404, "no_seat", "مفيش لاعب بالاسم ده في الغرفة.")
+                p = g["players"][idx]
+                if p.get("gone"):
+                    return self.fail(410, "seat_gone", "المقعد ده اتقفل بعد الغياب.")
+                p["token"] = new_token()      # تاب جديد بياخد المقعد، القديم بيخرج
+                p["tabs"] = p.get("tabs", 1) + 1
+                touch(p)
+                g["ver"] = g.get("ver", 0) + 1
+                save()
+                return self.ok({"roomCode": code, "token": p["token"],
+                                "room": view_for(g, idx)}, 200)
+
+        if method == "POST" and rest == ["abandon"]:
+            with LOCK:
+                g, pid = self.auth(code, q)
+                if g is None:
+                    return
+                others = [i for i, p in enumerate(g["players"]) if i != pid and p.get("gone")]
+                if not others:
+                    return self.fail(409, "not_gone", "التاني لسه موجود.")
+                if b.get("choice") == "solo":
+                    g["solo"] = True
+                    g["ver"] = g.get("ver", 0) + 1
+                    save()
+                    return self.ok({"room": view_for(g, pid)})
+                g["phase"] = "ending"
+                g["ending"] = [None, None]
+                g["ended_by"] = g["players"][pid]["name"]
+                g["end_reason"] = "abandoned"
+                g["ver"] = g.get("ver", 0) + 1
+                save()
+                return self.ok({"room": view_for(g, pid)})
+
         if method == "POST" and rest == ["join"]:
             if not b.get("ageOk"):
                 return self.fail(403, "age_required", "18+ مطلوب.")
@@ -801,10 +912,7 @@ class H(BaseHTTPRequestHandler):
                     return self.fail(404, "room_not_found", "مفيش غرفة بالكود ده.")
                 if len(g["players"]) >= 2:
                     return self.fail(409, "room_full", "الغرفة كاملة.")
-                g["players"].append({"name": (b.get("tempName") or "أنا").strip()[:20], "title": None,
-                                     "g": "f" if b.get("gender") == "f" else "m", "token": new_token(),
-                                     "rebellions": 2, "shadow_used": 0, "submitted": False,
-                                     "sw_submitted": False, "safeword": None, "secrets": {}})
+                g["players"].append(new_player(b.get("tempName"), b.get("gender")))
                 g["phase"] = "safeword"
                 g["ver"] = g.get("ver", 0) + 1
                 save()
@@ -815,6 +923,15 @@ class H(BaseHTTPRequestHandler):
             g, pid = self.auth(code, q)
             if g is None:
                 return
+            touch(g["players"][pid])
+            if rest and rest[0] not in ("heartbeat", "end", "abandon"):
+                oth = g["players"][1 - pid]
+                if (not oth.get("connected", True)) and not oth.get("gone") and not g.get("solo"):
+                    return self.fail(409, "other_away", "التاني مش موجود دلوقتي.")
+            if rest == ["heartbeat"]:
+                g["ver"] = g.get("ver", 0) + 1
+                save()
+                return self.ok({"room": view_for(g, pid)})
             try:
                 self.dispatch(method, g, pid, rest, b)
             except Exception as e:
@@ -857,17 +974,20 @@ class H(BaseHTTPRequestHandler):
             return do(a="card_edit", id=rest[1], text=b.get("text"))
         if head == "media" and method == "POST":
             data = b.get("data") or ""
-            m = re.match(r"data:(image/[a-z+]+);base64,(.+)", data, re.S)
+            m = re.match(r"data:((?:image|audio|video)/[a-z0-9.+-]+);base64,(.+)", data, re.S)
             if not m:
                 raise ValueError("الصورة مش مقروءة.")
             raw = base64.b64decode(m.group(2)[:8 * 1024 * 1024])
-            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}.get(m.group(1), "jpg")
+            kind = m.group(1).split("/")[0]
+            ext = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+                   "audio/webm": "weba", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                   "audio/ogg": "ogg", "video/mp4": "mp4", "video/webm": "webm"}.get(m.group(1), "bin")
             os.makedirs(MEDIA_DIR, exist_ok=True)
             mid = "%s-%d" % (g["code"], int(time.time() * 1000) % 10 ** 9)
             with open(os.path.join(MEDIA_DIR, mid + "." + ext), "wb") as f:
                 f.write(raw)
             g.setdefault("media", []).append({"id": mid, "ext": ext, "at": time.time(),
-                                              "kind": "photo", "by": pid})
+                                              "kind": kind, "by": pid})
             g["ver"] = g.get("ver", 0) + 1
             return self.ok({"room": view_for(g, pid), "mediaId": mid})
 
@@ -1139,6 +1259,7 @@ def main():
     say("  Stop with Ctrl+C", "اقفل بـ Ctrl+C")
     say("  --------------------------------------------------")
     say("")
+    threading.Thread(target=presence_sweep, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

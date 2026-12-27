@@ -55,7 +55,7 @@ with sync_playwright() as p:
     cc, c = ctx(b)
     c.goto("%s/?code=%s" % (BASE, code), wait_until="domcontentloaded")
     c.click("text=أنا فوق ١٨ وموافق")
-    c.wait_for_selector("text=الغرفة دي كاملة", timeout=8000)
+    c.wait_for_selector("text=الغرفة كاملة", timeout=8000)
     c.screenshot(path=os.path.join(SHOTS, "r5_full.png"))
     print("C: مرفوض ✓")
 

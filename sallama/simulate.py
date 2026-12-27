@@ -265,8 +265,14 @@ print("الشاشة: %s | اللي قفلها: %s" % (v["screen"], v.get("ended_
 me.shot("14_ending_p0"); her.shot("14_ending_p1")
 
 print("\n=== 7 · المسح ===")
-raw_before = open(STATE, encoding="utf-8").read()
-db_before = json.loads(raw_before)
+raw_before = ''
+for _ in range(20):
+    try:
+        raw_before = open(STATE, encoding="utf-8").read()
+        db_before = json.loads(raw_before)
+        break
+    except Exception:
+        time.sleep(0.15)
 print("قبل: %d صف في الغرف · %d بطاقة · %d سطر سجل"
       % (len(db_before["rooms"]), len(db_before["cards"]), len(db_before["session_logs"])))
 

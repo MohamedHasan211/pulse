@@ -118,7 +118,8 @@
   var app = document.getElementById('app');
   var S = {code:null, token:null, view:null, sel:null, key:'', err:'', name:'', g:'m',
            level:'mid', visual:false, busy:false, joinUrl:'', modal:null, drawer:null,
-           secrets:null, timer:null, left:0, ageOk:false, gone:false, wv:1, editId:null, sig:''};
+           secrets:null, timer:null, left:0, ageOk:false, gone:false, wv:1, editId:null, sig:'',
+           host:false, create:false, full:false};
 
   var RULES = [
     ["18+", "اللعبة دي لاتنين بالغين، موافقين، في أوضة واحدة أو بعيد. اللي جواها صريح وقذر بالكامل."],
@@ -306,7 +307,13 @@
     return h;
   }
 
-  function render(){
+  function render(){ try { _render(); } catch(e){ showError(e); } }
+
+  function showError(e){
+    try{ document.getElementById('app').innerHTML = '<pre style="color:#f89;font-size:11px;white-space:pre-wrap;padding:12px">'+String(e && (e.stack||e))+'</pre>'; }catch(x){}
+  }
+
+  function _render(){
     if(S.gone){ app.innerHTML = goneScreen(); return; }
     var v = S.view;
     if(!v){ app.innerHTML = lobby(); return; }
@@ -494,25 +501,60 @@
     return h;
   }
 
+  function shell(inner){
+    return '<div class="top"><div class="brand">PULSE</div><div></div>'+
+           '<button class="ic" data-act="rules">؟</button></div>'+inner;
+  }
+
   function lobby(v){
-    var h = '<div class="top"><div class="brand">PULSE</div><div></div>'+
-            '<button class="ic" data-act="rules">؟</button></div>';
-    if(!S.ageOk){
-      return h+'<div class="main"><div class="hero"><h1>PULSE</h1>'+
-        '<p>لعبة جنسية لاتنين بالغين، موافقين.<br>صريحة وقذرة بالكامل، وبموبايلين.</p></div>'+
-        '<div class="card sm" style="font-size:13px;font-family:var(--sans);line-height:1.9">'+
-        '18+ · كل حاجة بتتمسح بعد الجلسة · الكلمة الآمنة وزرار الإنهاء موجودين من أول ثانية</div>'+
-        '<button class="btn" data-act="age">أنا فوق ١٨ وموافق</button></div>'+modals(v);
-    }
-    if(S.code && (!v || v.joined.length === 1)){
-      return h+'<div class="main"><div class="hero"><h1>PULSE</h1><p>افتح الرابط ده على موبايله،<br>أو اكتب الكود</p></div>'+
-        '<div class="code">'+esc(S.code)+'</div><div class="linkbox">'+esc(S.joinUrl||'')+'</div>'+
-        '<div class="wait"><span class="pulse"></span>مستني التاني</div>'+
-        '<div class="note">الرابط ده بيشتغل من أي مكان، مش بس الواي فاي. أي حد معاه الرابط والكود يقدر يدخل، فبلاش تشاركه.</div></div>';
-    }
-    return h+'<div class="main">'+
+    if(!S.ageOk) return shell(ageGate());
+    if(v && v.joined && v.joined.length === 1 && (S.host || S.token)) return shell(waitingScreen(v));
+    if(S.full) return shell(fullScreen());
+    if(S.create) return shell(createForm());
+    return shell(joinForm());
+  }
+
+  function ageGate(){
+    return '<div class="main"><div class="hero"><h1>PULSE</h1>'+
+      '<p>لعبة جنسية لاتنين بالغين، موافقين.<br>صريحة وقذرة بالكامل، وبموبايلين.</p></div>'+
+      '<div class="card sm" style="font-size:13px;font-family:var(--sans);line-height:1.9">'+
+      '18+ · كل حاجة بتتمسح بعد الجلسة · الكلمة الآمنة وزرار الإنهاء موجودين من أول ثانية</div>'+
+      '<button class="btn" data-act="age">أنا فوق ١٨ وموافق</button></div>';
+  }
+
+  function waitingScreen(v){
+    return '<div class="main"><div class="hero"><h1>PULSE</h1><p>افتح الرابط ده على موبايله،<br>أو اكتب الكود</p></div>'+
+      '<div class="code">'+esc(v.code || S.code)+'</div>'+
+      '<div class="linkbox">'+esc(S.joinUrl||'')+'</div>'+
+      '<div class="wait"><span class="pulse"></span>مستني التاني</div>'+
+      '<div class="note">الرابط ده بيشتغل من أي مكان. أي حد معاه الرابط والكود يقدر يدخل، فبلاش تشاركه.</div></div>';
+  }
+
+  function fullScreen(){
+    return '<div class="main"><div class="hero"><h1>PULSE</h1>'+
+      '<p>الغرفة دي كاملة.<br>الاتنين موجودين خلاص.</p></div>'+
+      '<div class="card sm" style="font-family:var(--sans);font-size:13.5px;line-height:1.9;color:var(--ink)">'+
+      'لو إنت واحد منهم، افتح اللعبة من نفس الموبايل اللي دخلت بيه. لو الكود غلط، جرّب كود تاني.</div>'+
+      '<button class="btn ghost" data-act="backjoin">كود تاني</button></div>';
+  }
+
+  function joinForm(){
+    return '<div class="main">'+
+      '<div class="hero"><h1>PULSE</h1><p>الكود واسمك، وبعدها إنت جوه.</p></div>'+
+      '<div><div class="lbl">الكود</div><input type="text" id="cd" autocapitalize="characters" '+
+        'autocomplete="off" spellcheck="false" maxlength="6" placeholder="٤ حروف" value="'+esc(S.code||'')+'"></div>'+
+      '<input type="text" id="nm" placeholder="اسمك" value="'+esc(S.name)+'" autocomplete="off" autofocus>'+
+      '<div class="seg"><button data-g="m" class="'+(S.g==='m'?'on':'')+'">أنا ولد</button>'+
+      '<button data-g="f" class="'+(S.g==='f'?'on':'')+'">أنا بنت</button></div>'+
+      '<div class="err">'+esc(S.err)+'</div>'+
+      '<button class="btn" data-act="join">ادخل</button>'+
+      '<div class="links"><button data-act="create">مفيش كود؟ اعمل غرفة جديدة</button></div></div>';
+  }
+
+  function createForm(){
+    return '<div class="main">'+
       '<div class="hero"><h1>PULSE</h1><p>أربع موجات، قوة بتتقلب،<br>وكلام مش بيتقال عادةً.</p></div>'+
-      '<input type="text" id="nm" placeholder="اسمك" value="'+esc(S.name)+'" autocomplete="off">'+
+      '<input type="text" id="nm" placeholder="اسمك" value="'+esc(S.name)+'" autocomplete="off" autofocus>'+
       '<div class="seg"><button data-g="m" class="'+(S.g==='m'?'on':'')+'">أنا ولد</button>'+
       '<button data-g="f" class="'+(S.g==='f'?'on':'')+'">أنا بنت</button></div>'+
       '<div><div class="lbl">أقصى حد</div><div class="seg">'+
@@ -524,23 +566,7 @@
         '<button data-vis="1" class="'+(S.visual?'on':'')+'">مسموح</button></div></div>'+
       '<div class="err">'+esc(S.err)+'</div>'+
       '<button class="btn" data-act="start">اعمل جلسة</button>'+
-      '<div class="note">كل حاجة على اللابتوب بتاعكم. مفيش حاجة بتطلع على النت.</div></div>'+modals(v);
-  }
-
-  function joinScreen(){
-    var h = '<div class="top"><div class="brand">PULSE</div><div></div>'+
-            '<button class="ic" data-act="rules">؟</button></div>';
-    if(!S.ageOk){
-      return h+'<div class="main"><div class="hero"><h1>PULSE</h1>'+
-        '<p>إنت داخل على جلسة شغالة.<br>18+ بس.</p></div>'+
-        '<button class="btn" data-act="age">أنا فوق ١٨ وموافق</button></div>'+modals(S.view);
-    }
-    return h+'<div class="main"><div class="hero"><h1>PULSE</h1><p>اكتب اسمك وادخل.</p></div>'+
-      '<input type="text" id="nm" placeholder="اسمك" value="'+esc(S.name)+'" autocomplete="off">'+
-      '<div class="seg"><button data-g="m" class="'+(S.g==='m'?'on':'')+'">أنا ولد</button>'+
-      '<button data-g="f" class="'+(S.g==='f'?'on':'')+'">أنا بنت</button></div>'+
-      '<div class="err">'+esc(S.err)+'</div>'+
-      '<button class="btn" data-act="join">ادخل</button></div>'+modals(S.view);
+      '<div class="links"><button data-act="backjoin">عندي كود</button></div></div>';
   }
 
   document.addEventListener('click', function(e){
@@ -565,6 +591,8 @@
 
     var a = t.getAttribute('data-act');
     if(a==='age'){ S.ageOk = true; render(); return; }
+    if(a==='create'){ S.create = true; S.err=''; render(); return; }
+    if(a==='backjoin'){ S.create = false; S.full = false; S.err=''; render(); return; }
     if(a==='rules'){ S.modal='rules'; render(); return; }
     if(a==='log'){ S.modal='log'; render(); return; }
     if(a==='rename'){ S.modal='rename'; render(); return; }
@@ -610,8 +638,9 @@
         allowMedia:S.visual, ageOk:S.ageOk}, 'none').then(function(r){
         if(!r.j.success){ S.err=r.j.error.message; render(); return; }
         var d = r.j.data;
-        S.code=d.roomCode; S.token=d.token; S.joinUrl=d.joinUrl;
+        S.code=d.roomCode; S.token=d.token; S.joinUrl=d.joinUrl; S.host=true; S.create=false;
         localStorage.setItem('pl.code',S.code);
+        localStorage.setItem('pl.host.'+S.code,'1');
         localStorage.setItem('pl.tok.'+S.code,S.token);
         S.ver = undefined; applyView(d.room); startPoll();
       });
@@ -621,10 +650,13 @@
       if(!S.name){ S.err='اكتب اسمك'; render(); return; }
       api('POST','/rooms/'+S.code+'/join',{tempName:S.name, gender:S.g, ageOk:S.ageOk}, 'none')
       .then(function(r){
-        if(!r.j.success){ S.err=r.j.error.message; render(); return; }
+        if(!r.j.success){
+          if(r.j.error.code==='room_full'){ S.full=true; render(); return; }
+          S.err=r.j.error.message; render(); return;
+        }
         S.token=r.j.data.token; localStorage.setItem('pl.tok.'+S.code,S.token);
         S.ver = undefined; applyView(r.j.data.room); startPoll();
-      });
+      }).catch(function(e){ S.err = 'JOIN FAIL: ' + (e && e.message ? e.message : e); render(); });
       return;
     }
     if(a==='sw'){
@@ -655,6 +687,7 @@
   }
   document.addEventListener('input', function(e){
     if(e.target.id==='nm') S.name = e.target.value;
+    if(e.target.id==='cd') S.code = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,'');
     if(e.target.hasAttribute && e.target.hasAttribute('data-slot') && S.secrets)
       S.secrets[e.target.getAttribute('data-slot')].t = e.target.value;
   });
@@ -673,7 +706,17 @@
           else render();
         })
         .catch(function(){ render(); });
-    } else { render(); }
+    } else {
+      S.host = (code && localStorage.getItem('pl.host.' + code) === '1') || false;
+      if(code){
+        api('GET','/rooms/'+code+'/status').then(function(r){
+          if(r.j && r.j.success && r.j.data.full){ S.full = true; }
+          render();
+        }).catch(function(){ render(); });
+        return;
+      }
+      render();
+    }
   }
   boot();
 })();

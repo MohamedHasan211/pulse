@@ -701,41 +701,56 @@ class H(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 return self.fail(404, "no_ui", "index.html مش موجود")
         parts = [x for x in u.path.split("/") if x]
-        if parts[:3] == ["api", "v1", "rooms"] and len(parts) >= 4:
-            code = parts[3].upper()
+        if parts[:3] != ["api", "v1", "rooms"] or len(parts) < 4:
+            return self.fail(404, "no_route", "مفيش مسار كده.")
+        code = parts[3].upper()
+
+        # بروب الباب: موجود؟ كامل؟ من غير أي بيانات غرفة
+        if len(parts) == 5 and parts[4] == "status":
+            with LOCK:
+                g = GAMES.get(code)
+                if not g:
+                    return self.fail(404, "room_not_found", "مفيش غرفة بالكود ده.")
+                return self.ok({"exists": True, "full": len(g["players"]) >= 2})
+
+        # long-poll: القفل بيتفتح بين كل نظرة، مش بيتقفل ٢٠ ثانية
+        if len(parts) == 5 and parts[4] == "wait":
             with LOCK:
                 g, pid = self.auth(code, q)
                 if g is None:
                     return
-                if len(parts) == 4:
-                    return self.ok({"room": view_for(g, pid), "ver": g.get("ver", 0)})
-                if parts[4] == "media" and len(parts) == 6:
-                    mid = parts[5]
-                    for m in g.get("media", []):
-                        if m["id"] == mid:
-                            fp = os.path.join(MEDIA_DIR, mid + "." + m["ext"])
-                            if os.path.exists(fp):
-                                with open(fp, "rb") as f:
-                                    return self._send(200, f.read(),
-                                                      "image/%s" % ("jpeg" if m["ext"] == "jpg" else m["ext"]))
-                    return self.fail(404, "no_media", "الصورة مش موجودة.")
-                if parts[4] == "wait":
-                    since = int((q.get("since") or ["-1"])[0])
-                    deadline = time.time() + min(25, int((q.get("timeout") or ["20"])[0]))
-                    while time.time() < deadline:
-                        if g.get("ver", 0) != since:
-                            break
-                        time.sleep(0.25)
-                        if GAMES.get(code) is None:
-                            return self.fail(404, "room_not_found", "الغرفة اتمسحت.")
-                    return self.ok({"room": view_for(g, pid), "ver": g.get("ver", 0)})
-                if parts[4] == "logs":
-                    return self.ok({"logs": g["log"]})
-                if parts[4] == "cards":
-                    w = g["wave"]
-                    return self.ok({"wave": w})
-                return self.fail(404, "no_route", "مفيش مسار كده.")
-        self.fail(404, "no_route", "مفيش مسار كده.")
+                since = int((q.get("since") or ["-1"])[0])
+                deadline = time.time() + min(25, int((q.get("timeout") or ["20"])[0]))
+            while True:
+                with LOCK:
+                    g = GAMES.get(code)
+                    if g is None:
+                        return self.fail(404, "room_not_found", "الغرفة اتمسحت.")
+                    if g.get("ver", 0) != since or time.time() >= deadline:
+                        return self.ok({"room": view_for(g, pid), "ver": g.get("ver", 0)})
+                time.sleep(0.25)
+
+        with LOCK:
+            g, pid = self.auth(code, q)
+            if g is None:
+                return
+            if len(parts) == 4:
+                return self.ok({"room": view_for(g, pid), "ver": g.get("ver", 0)})
+            if parts[4] == "media" and len(parts) == 6:
+                mid = parts[5]
+                for m in g.get("media", []):
+                    if m["id"] == mid:
+                        fp = os.path.join(MEDIA_DIR, mid + "." + m["ext"])
+                        if os.path.exists(fp):
+                            with open(fp, "rb") as f:
+                                return self._send(200, f.read(),
+                                                  "image/%s" % ("jpeg" if m["ext"] == "jpg" else m["ext"]))
+                return self.fail(404, "no_media", "الصورة مش موجودة.")
+            if parts[4] == "logs":
+                return self.ok({"logs": g["log"]})
+            if parts[4] == "cards":
+                return self.ok({"wave": g["wave"]})
+            return self.fail(404, "no_route", "مفيش مسار كده.")
 
     def do_POST(self):
         self.route("POST")

@@ -14,5 +14,9 @@ sallama/media/
 bin/
 sallama/bin/
 
+# سكرين شوتس الاختبارات (browser_test.py وsimulate.py بيكتبوها هنا)
+shots/
+sallama/shots/
+
 __pycache__/
 *.pyc

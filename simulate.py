@@ -10,8 +10,10 @@
 """
 import json
 import os
+import shutil
 import socket as _sock
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -19,9 +21,15 @@ import urllib.request
 BASE = os.environ.get("PULSE_URL", "http://127.0.0.1:8099")
 HERE = os.path.dirname(os.path.abspath(__file__))
 SHOTS = os.path.join(HERE, "shots")
-STATE = os.path.join(HERE, "pulse-state.json")
+# نفس قاعدة السيرفر بالحرف: PULSE_DATA، وإلا %APPDATA%\Pulse (أو ~/Pulse على لينكس)
+DATA = (os.environ.get("PULSE_DATA")
+        or os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Pulse"))
+STATE = os.path.join(DATA, "pulse-state.json")
 os.makedirs(SHOTS, exist_ok=True)
-CHROME = "/usr/bin/google-chrome"
+# كروم من البيئة أو من الـPATH، مش مسار مثبّت على جهاز حد
+CHROME = (os.environ.get("PULSE_CHROME")
+          or shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+          or shutil.which("chromium") or shutil.which("chromium-browser"))
 PIN = os.environ.get("PULSE_DNS_PIN")
 if PIN:
     _h, _ip = PIN.split("=")
@@ -103,6 +111,9 @@ class P:
         if os.environ.get("NO_SHOTS"):
             print("   (shot %s skipped)" % tag)
             return None
+        if not CHROME:
+            print("   (shot %s skipped: مفيش كروم، حط PULSE_CHROME)" % tag)
+            return None
         path = os.path.join(SHOTS, "%s.png" % tag)
         extra = []
         if PIN:
@@ -110,7 +121,7 @@ class P:
         subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
                         "--hide-scrollbars", "--window-size=390,844",
                         "--force-device-scale-factor=2", "--virtual-time-budget=6000",
-                        "--user-data-dir=/tmp/chrome-%s-%s" % (tag, self.label),
+                        "--user-data-dir=" + tempfile.mkdtemp(prefix="pulse-chrome-"),
                         "--screenshot=" + path] + extra + [
                         "%s/?code=%s&token=%s" % (BASE, CODE, self.token)],
                        check=True, capture_output=True)

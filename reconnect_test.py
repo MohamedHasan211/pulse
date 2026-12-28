@@ -22,7 +22,7 @@ def ctx(b):
 
 
 with sync_playwright() as p:
-    b = p.chromium.launch(executable_path="/usr/bin/google-chrome",
+    b = p.chromium.launch(executable_path=os.environ.get("PULSE_CHROME") or None,
                           args=["--no-sandbox", "--disable-gpu"])
 
     # A: الهوست

@@ -143,6 +143,8 @@
       .then(function(r){ return r.json().then(function(j){ return {status:r.status, j:j}; }); });
   }
 
+  var APPVER = '__VERSION__';
+
   var ROUTES = {
     sw:['POST','/safe-word'], harmony:['POST','/harmony'], begin:['POST','/start'],
     wave_go:['POST','/wave'], pick:['POST','/cards/play'], obey:['POST','/played-cards'],
@@ -150,7 +152,8 @@
     shadow_done:['POST','/played-cards'], next:['POST','/turn/next'],
     gate:['PATCH','/wave'], final_pick:['POST','/final-card'], write:['POST','/cards'],
     shadow_write:['POST','/shadow'], rename:['PATCH','/players/other'],
-    kill:['POST','/end'], end_choice:['POST','/end-choice']
+    kill:['POST','/end'], end_choice:['POST','/end-choice'],
+    update:['POST','/update'], save_card:['POST','/save-card']
   };
 
   function shape(a, b){
@@ -170,6 +173,7 @@
               willingChips:q.take.chips, notWilling:q.no.t, notWillingChips:q.no.chips};
     }
     if(a==='shadow_write') return {text:b.text};
+    if(a==='save_card') return {text:b.text, wave:b.wave, type:'use'};
     return {};
   }
 
@@ -187,6 +191,8 @@
     var sig = JSON.stringify(v);
     if(k !== S.key){ S.sel = null; S.key = k; }
     S.view = v;
+    if(v && v.version) S.appver = v.version;
+    if(!S.appver) S.appver = APPVER;
     if(v.screen === 'after'){ startTimer(v.left); }
     if(sig === S.sig) return;        // نفس الحالة: مفيش داعي نعيد الرسم
     S.sig = sig;
@@ -269,6 +275,7 @@
     var pips=''; for(var i=1;i<=4;i++) pips += '<i class="'+(i<=v.wave?'on':'')+'"></i>';
     return '<div class="top"><div class="brand">PULSE</div><div class="pips">'+pips+'</div>'+
            '<div style="display:flex;gap:6px">'+
+           '<button class="ic" data-act="upd" title="نسخة '+(S.appver||'')+'">↻</button>'+
            '<button class="ic" data-act="rules">؟</button>'+
            '<button class="ic kill" data-act="kill">✕</button></div></div>';
   }
@@ -362,6 +369,7 @@
         '<textarea id="drw" rows="4" placeholder="اكتب البطاقة..."></textarea>'+
         (sh?'':'<div class="lbl" style="margin-top:12px">الموجة</div><div class="seg">'+opts+'</div>')+
         '<div style="height:12px"></div><button class="btn" data-act="drw_save">'+(sh?'حطها في النص':'ضيفها')+'</button>'+
+        (sh?'':'<div style="height:8px"></div><button class="btn ghost" data-act="drw_keep">احفظها في بنكي كمان</button>')+
         '<div style="height:8px"></div><button class="btn ghost" data-act="close">إلغاء</button></div></div>';
     }
     return h;
@@ -591,7 +599,8 @@
       '<div class="code">'+esc(v.code || S.code)+'</div>'+
       '<div class="linkbox">'+esc(S.joinUrl||'')+'</div>'+
       '<div class="wait"><span class="pulse"></span>مستني التاني</div>'+
-      '<div class="note">الرابط ده بيشتغل من أي مكان. أي حد معاه الرابط والكود يقدر يدخل، فبلاش تشاركه.</div></div>';
+      '<div class="note">الرابط ده بيشتغل من أي مكان. أي حد معاه الرابط والكود يقدر يدخل، فبلاش تشاركه.</div>'+
+      '<div class="links"><button data-act="upd">نسخة '+esc(S.appver||'')+' · تحديث</button></div></div>';
   }
 
   function fullScreen(){
@@ -687,6 +696,21 @@
     }
     if(a==='shadow'){ S.modal='shadow'; render(); return; }
     if(a==='sel'){ S.sel = parseInt(t.getAttribute('data-i'),10); render(); return; }
+    if(a==='upd'){
+      S.busy=true; render();
+      act({a:'update'}).then(function(r){
+        S.busy=false;
+        S.err = (r && r.ok) ? (r.note || 'تم') : ((r && r.error) || 'التحديث مش متاح دلوقتي');
+        render();
+      }).catch(function(){ S.busy=false; S.err='التحديث مش متاح دلوقتي'; render(); });
+      return;
+    }
+    if(a==='drw_keep'){
+      var kt = ($('drw')||{}).value||'';
+      if(!kt.trim()){ S.err='اكتب حاجة'; render(); return; }
+      act({a:'save_card', text:kt, wave:S.wv||1}).then(function(){});
+      S.modal=null; act({a:'write', text:kt, w:S.wv||1}); return;
+    }
     if(a==='drw_save'){
       var txt = ($('drw')||{}).value||'';
       if(!txt.trim()){ S.err='اكتب حاجة'; render(); return; }
@@ -708,6 +732,7 @@
         if(!r.j.success){ S.err=r.j.error.message; render(); return; }
         var d = r.j.data;
         S.code=d.roomCode; S.token=d.token; S.joinUrl=d.joinUrl; S.host=true; S.create=false;
+        S.appver=(d.room&&d.room.version)||d.version||APPVER;
         localStorage.setItem('pl.code',S.code);
         localStorage.setItem('pl.host.'+S.code,'1');
         localStorage.setItem('pl.name.'+S.code, S.name);

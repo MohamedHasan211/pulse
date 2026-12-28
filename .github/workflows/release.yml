@@ -1,0 +1,91 @@
+name: release
+
+# بيرفع نسخة ويندوز جاهزة: Pulse-Setup.exe + pulse.zip + latest.json
+# يتشغّل لما ترفع تاج v1.0.0، أو يدوي من تبويب Actions.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: v
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "version = $ver"
+
+      - name: Stage app
+        shell: pwsh
+        run: |
+          $src = if (Test-Path sallama) { "sallama" } else { "." }
+          New-Item -ItemType Directory -Force -Path dist/pulse | Out-Null
+          foreach ($f in @("server.py","index.html","content.py","run-windows.bat",
+                           "pulse.ico","VERSION","README.md","RUN-WINDOWS.txt")) {
+            $p = Join-Path $src $f
+            if (Test-Path $p) { Copy-Item $p dist/pulse/ }
+          }
+          Copy-Item install.ps1 dist/pulse/ -ErrorAction SilentlyContinue
+          Copy-Item VERSION dist/pulse/VERSION -Force
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/pulse/* -DestinationPath dist/pulse.zip -Force
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y | Out-Null
+          $iss = Get-Content installer.iss -Raw
+          $iss = $iss.Replace("__VERSION__", "${{ steps.v.outputs.version }}")
+          Set-Content installer.build.iss $iss -Encoding UTF8
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.build.iss
+          Get-ChildItem dist
+
+      - name: Manifest + checksums
+        shell: pwsh
+        run: |
+          $zip = "dist/pulse.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $ver = "${{ steps.v.outputs.version }}"
+          $repo = "${{ github.repository }}"
+          $man = [ordered]@{
+            version = $ver
+            url     = "https://github.com/$repo/releases/latest/download/pulse.zip"
+            sha256  = $hash
+            notes   = "Pulse $ver"
+          }
+          $man | ConvertTo-Json | Set-Content dist/latest.json -Encoding UTF8
+          Get-Content dist/latest.json
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', steps.v.outputs.version) }}
+          name: Pulse ${{ steps.v.outputs.version }}
+          draft: false
+          files: |
+            dist/Pulse-Setup.exe
+            dist/pulse.zip
+            dist/latest.json
+          body: |
+            **Pulse ${{ steps.v.outputs.version }}**
+
+            ويندوز: نزّل `Pulse-Setup.exe` ودوس مرتين. أو سطر واحد في PowerShell:
+
+            ```
+            powershell -c "irm https://raw.githubusercontent.com/${{ github.repository }}/main/install.ps1 | iex"
+            ```
+
+            بياناتك (بطاقاتك، بنكك، جلساتك) في `%APPDATA%\Pulse` ومش بتتمسح مع التحديث.

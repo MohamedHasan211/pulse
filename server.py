@@ -26,7 +26,32 @@ from urllib.parse import urlparse, parse_qs
 import content as C
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(HERE, "pulse-state.json")
+APP_VERSION = "1.0.0"
+UPDATE_MANIFEST = (os.environ.get("PULSE_UPDATE_URL") or
+                   "https://github.com/MohamedHasan211/pulse/releases/latest/download/latest.json")
+
+# بيانات المستخدم بره الكود: التحديث بيمسح الكود بس، مش بياناته
+def _data_dir():
+    if os.environ.get("PULSE_DATA"):
+        d = os.environ["PULSE_DATA"]
+    elif os.name == "nt":
+        d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Pulse")
+    else:
+        d = os.path.join(os.path.expanduser("~"), ".pulse")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+DATA_DIR = _data_dir()
+STATE_FILE = os.path.join(DATA_DIR, "pulse-state.json")
+MY_CARDS_FILE = os.path.join(DATA_DIR, "my-cards.json")
+LIVE_FILE = os.path.join(DATA_DIR, "rooms-live.json")
+
+# النسخة القديمة كانت بتكتب جوه مجلد البرنامج. بنقرا منها مرة واحدة وبننقلها،
+# وبنسيبها في مكانها — مش بنمسح حاجة من عنده أبدًا.
+LEGACY_STATE = os.path.join(HERE, "pulse-state.json")
+LEGACY_LIVE = os.path.join(HERE, "rooms-live.json")
+LEGACY_MY = os.path.join(HERE, "my-cards.json")
+LEGACY_MEDIA = os.path.join(HERE, "media")
 LOCK = threading.Lock()
 GAMES = {}
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -38,7 +63,30 @@ LEVELS = {"light": 2, "mid": 3, "heavy": 4}
 LEVEL_AR = {"light": "خفيف", "mid": "متوسط", "heavy": "عنيف"}
 AWAY_SECONDS = int(os.environ.get("PULSE_AWAY_SECONDS", "25"))   # سكوت = بعيد
 GONE_SECONDS = int(os.environ.get("PULSE_GONE_SECONDS", "600"))  # ١٠ دقايق = خلاص
-MEDIA_DIR = os.path.join(HERE, "media")
+MEDIA_DIR = os.path.join(DATA_DIR, "media")
+CONFIG_FILE = os.path.join(DATA_DIR, "pulse-config.json")
+
+# نفق ثابت: quick = رابط عشوائي كل مرة، token = نفق مسمّى بـ cloudflared،
+# command = أي أمر بيطلع رابط (tailscale funnel / ngrok / غيره)، none = شبكة محلية بس
+CONFIG_DEFAULT = {"tunnel": {"mode": "quick", "token": "", "hostname": "", "command": ""}}
+
+
+def config():
+    cfg = json.loads(json.dumps(CONFIG_DEFAULT))
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            user = json.load(f)
+        if isinstance(user.get("tunnel"), dict):
+            cfg["tunnel"].update({k: v for k, v in user["tunnel"].items() if v is not None})
+    except FileNotFoundError:
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return cfg
 PUBLIC = {"url": None, "proc": None}
 CF_URL = os.environ.get("PULSE_CF_URL") or "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-%s"
 
@@ -65,6 +113,119 @@ DB = db_new()
 _seeded = False
 
 
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def migrate_legacy():
+    """لو النسخة القديمة سابت بياناتها جوه مجلد البرنامج، بنجيبها هنا.
+    مفيش حاجة بتتمسح، ومفيش حاجة موجودة هنا بتتكتب عليها: بنضم الناقص بس."""
+    moved = {"rooms": 0, "cards": 0, "bank": 0, "media": 0, "state": False}
+
+    old = _read_json(LEGACY_STATE)
+    if isinstance(old, dict):
+        cur = _read_json(STATE_FILE)
+        if not isinstance(cur, dict):
+            cur = db_new()
+            moved["state"] = True
+        for table in db_new().keys():
+            if not isinstance(old.get(table), dict):
+                continue
+            for k, v in old[table].items():
+                if k not in cur.get(table, {}):
+                    cur.setdefault(table, {})[k] = v
+                    if table == "rooms":
+                        moved["rooms"] += 1
+                    if table == "cards":
+                        moved["cards"] += 1
+        try:
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=1, default=list)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, STATE_FILE)
+        except Exception as e:
+            print("!! مش قادر أنقل الحالة القديمة:", repr(e), flush=True)
+
+    # بنك بطاقاته: ضم بالكلام، مش استبدال
+    old_bank = _read_json(LEGACY_MY)
+    if isinstance(old_bank, list) and old_bank:
+        cur_bank = my_cards()
+        seen = {str(r.get("text", "")).strip() for r in cur_bank}
+        for r in old_bank:
+            t = str(r.get("text", "")).strip()
+            if t and t not in seen:
+                cur_bank.append(r)
+                seen.add(t)
+                moved["bank"] += 1
+        try:
+            with open(MY_CARDS_FILE, "w", encoding="utf-8") as f:
+                json.dump(cur_bank, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    # بطاقاته اللي كتبها جوه غرفة في النسخة القديمة: بندخلها بنكه
+    old_state = _read_json(LEGACY_STATE)
+    if isinstance(old_state, dict):
+        cur_bank = my_cards()
+        seen = {str(r.get("text", "")).strip() for r in cur_bank}
+        added = 0
+        for c in (old_state.get("cards") or {}).values():
+            if not isinstance(c, dict) or not c.get("room_id"):
+                continue
+            t = str(c.get("text") or "").strip()
+            if t and t not in seen:
+                cur_bank.append({"text": t, "wave": max(1, min(4, int(c.get("wave") or 1))),
+                                 "type": c.get("type") or "use", "at": time.time(),
+                                 "from": "old"})
+                seen.add(t)
+                added += 1
+        if added:
+            try:
+                with open(MY_CARDS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(cur_bank, f, ensure_ascii=False, indent=1)
+            except Exception:
+                pass
+            moved["bank"] += added
+
+    # الصور والصوت: نسخ الناقص بس، والأصل بيفضل مكانه
+    if os.path.isdir(LEGACY_MEDIA):
+        try:
+            os.makedirs(MEDIA_DIR, exist_ok=True)
+            for name in os.listdir(LEGACY_MEDIA):
+                src = os.path.join(LEGACY_MEDIA, name)
+                dst = os.path.join(MEDIA_DIR, name)
+                if os.path.isfile(src) and not os.path.exists(dst):
+                    shutil.copy2(src, dst)
+                    moved["media"] += 1
+        except Exception:
+            pass
+
+    if any(moved[k] for k in ("rooms", "cards", "bank", "media")) or moved["state"]:
+        print("  >>> لقيت بيانات من النسخة القديمة ونقلتها: %s" % moved, flush=True)
+    return moved
+
+
+def load_state():
+    """بنرجّع الغرف اللي كانت شغالة، والجداول اللي كانت متخزنة."""
+    raw = _read_json(LIVE_FILE)
+    if isinstance(raw, dict):
+        for code, g in (raw.get("games") or {}).items():
+            if isinstance(g, dict) and g.get("code"):
+                GAMES[code] = g
+    st = _read_json(STATE_FILE)
+    if isinstance(st, dict):
+        for table in db_new().keys():
+            if isinstance(st.get(table), dict):
+                DB[table].update(st[table])
+    return len(GAMES)
+
+
 def seed_bank():
     """بنك البطاقات اللي بيتشحن مع اللعبة: cards بـ room_id = null."""
     global _seeded
@@ -72,7 +233,10 @@ def seed_bank():
         return
     for i, row in enumerate(C.CARDS + C.HIS_CARDS + [(a, b, c, d) for (a, b, c, d, *_) in C.HIS_CARDS_2 + C.REMOTE]):
         w, t, m, f = row
-        DB["cards"]["bank:%d" % i] = {"id": "bank:%d" % i, "room_id": None, "created_by": None,
+        _bid = "bank:%d" % i
+        if _bid in DB["cards"]:
+            continue
+        DB["cards"][_bid] = {"id": _bid, "room_id": None, "created_by": None,
                                       "type": t, "wave": w, "intensity": w,
                                       "text": f or m, "text_m": m, "text_f": f or m, "authored_by": "him" if i >= len(C.CARDS) else None,
                                       "is_mandatory": False, "is_shadow": False, "is_used": False}
@@ -134,8 +298,21 @@ def save():
     try:
         for g in GAMES.values():
             project(g)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(DB, f, ensure_ascii=False, indent=1, default=list)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_FILE)
+        try:
+            tmp2 = LIVE_FILE + ".tmp"
+            with open(tmp2, "w", encoding="utf-8") as f:
+                json.dump({"games": GAMES}, f, ensure_ascii=False, default=list)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp2, LIVE_FILE)
+        except Exception as e:
+            print("!! مش قادر أكتب الغرف:", repr(e), flush=True)
     except Exception as e:
         print("!! مش قادر أكتب الحالة:", repr(e), flush=True)
 
@@ -186,6 +363,23 @@ def text_of(card, gender):
     return card["f"] if gender == "f" else card["m"]
 
 
+def my_cards():
+    try:
+        with open(MY_CARDS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def save_my_card(text, wave, kind="use"):
+    rows = my_cards()
+    rows.append({"text": text, "wave": max(1, min(4, int(wave or 1))), "type": kind,
+                 "at": time.time()})
+    with open(MY_CARDS_FILE, "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False, indent=1)
+    return rows
+
+
 def build_deck(g, w):
     pool = [bank_card(i, r) for i, r in enumerate(C.CARDS)
             if r[0] == w and ("b%d" % i) not in g["hidden"]]
@@ -200,6 +394,11 @@ def build_deck(g, w):
             continue
         pool.append({"id": "h2%d" % i, "w": r[0], "t": r[1], "m": r[2], "f": r[3] or r[2],
                      "src": "him", "tag": tag})
+    for i, r in enumerate(my_cards()):
+        if r.get("wave") != w or ("m%d" % i) in g["hidden"]:
+            continue
+        pool.append({"id": "m%d" % i, "w": w, "t": r.get("type", C.USE),
+                     "m": r["text"], "f": r["text"], "src": "mine", "tag": None})
     for i, r in enumerate(C.REMOTE):
         tag = r[4] if len(r) > 4 else None
         if r[0] != w or ("r%d" % i) in g["hidden"]:
@@ -283,6 +482,7 @@ def view_for(g, pid):
         "safeword": g.get("safeword"),
         "log": [{"w": e["w"], "k": e["k"], "who": e["who"], "text": e["text"]} for e in g["log"]],
         "final": g["final"],
+        "version": APP_VERSION,
         "other_away": (not oth.get("connected", True)) and not oth.get("gone"),
         "other_gone": bool(oth.get("gone")),
         "away_left": int(max(0, GONE_SECONDS - (time.time() - oth["away_since"]))) if oth.get("away_since") else GONE_SECONDS,
@@ -733,7 +933,11 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            # التاب اتقفل والرد في النص. عادي، مش خطأ.
+            return
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -763,7 +967,8 @@ class H(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html"):
             try:
                 with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
-                    return self._send(200, f.read(), "text/html; charset=utf-8")
+                    html = f.read().replace("__VERSION__", APP_VERSION)
+                return self._send(200, html, "text/html; charset=utf-8")
             except FileNotFoundError:
                 return self.fail(404, "no_ui", "index.html مش موجود")
         parts = [x for x in u.path.split("/") if x]
@@ -815,6 +1020,9 @@ class H(BaseHTTPRequestHandler):
                                       "webm": "video/webm"}.get(m["ext"], "application/octet-stream")
                                 return self._send(200, f.read(), ct)
                 return self.fail(404, "no_media", "الصورة مش موجودة.")
+            if parts[4] == "version":
+                return self.ok({"version": APP_VERSION, "dataDir": DATA_DIR,
+                                "updateUrl": UPDATE_MANIFEST})
             if parts[4] == "logs":
                 return self.ok({"logs": g["log"]})
             if parts[4] == "cards":
@@ -850,9 +1058,14 @@ class H(BaseHTTPRequestHandler):
                 g["ver"] = 1
                 save()
                 host = self.headers.get("Host") or "localhost:8099"
-                print("\n  غرفة %s\n  الرابط التاني: http://%s/?code=%s\n" % (g["code"], host, g["code"]))
+                if PUBLIC.get("url"):
+                    # الرابط اللي بيتنسخ هو العنوان الثابت، مش عنوان الجهاز اللي فتح الصفحة
+                    link = "%s/?code=%s" % (PUBLIC["url"].rstrip("/"), g["code"])
+                else:
+                    link = "http://%s/?code=%s" % (host, g["code"])
+                print("\n  غرفة %s\n  الرابط التاني: %s\n" % (g["code"], link))
                 return self.ok({"roomCode": g["code"], "token": g["players"][0]["token"],
-                                "joinUrl": "http://%s/?code=%s" % (host, g["code"]),
+                                "joinUrl": link,
                                 "room": view_for(g, 0)}, 201)
 
         if parts[:3] != ["api", "v1", "rooms"] or len(parts) < 4:
@@ -860,6 +1073,17 @@ class H(BaseHTTPRequestHandler):
 
         code = parts[3].upper()
         rest = parts[4:]
+
+        if method == "POST" and rest == ["save-card"]:
+            with LOCK:
+                g, pid = self.auth(code, q)
+                if g is None:
+                    return
+                txt = (b.get("text") or "").strip()[:220]
+                if not txt:
+                    return self.fail(400, "empty", "مفيش نص.")
+                rows = save_my_card(txt, b.get("wave") or g["wave"], b.get("type") or C.USE)
+                return self.ok({"saved": len(rows)})
 
         if method == "POST" and rest == ["rejoin"]:
             if not b.get("ageOk"):
@@ -924,10 +1148,12 @@ class H(BaseHTTPRequestHandler):
             if g is None:
                 return
             touch(g["players"][pid])
-            if rest and rest[0] not in ("heartbeat", "end", "abandon"):
-                oth = g["players"][1 - pid]
-                if (not oth.get("connected", True)) and not oth.get("gone") and not g.get("solo"):
+            if rest and rest[0] not in ("heartbeat", "end", "abandon", "update"):
+                oth = g["players"][1 - pid] if len(g["players"]) > 1 else None
+                if oth and (not oth.get("connected", True)) and not oth.get("gone") and not g.get("solo"):
                     return self.fail(409, "other_away", "التاني مش موجود دلوقتي.")
+            if method == "POST" and rest == ["update"]:
+                return self.ok(do_update())
             if rest == ["heartbeat"]:
                 g["ver"] = g.get("ver", 0) + 1
                 save()
@@ -1134,10 +1360,68 @@ def ensure_cf():
 
 
 def tunnel_start(port, timeout=45):
+    tcfg = config()["tunnel"]
+    mode = (tcfg.get("mode") or "quick").lower()
+
+    if mode == "none":
+        return None, "tunnel off (mode=none)"
+
+    if mode == "command":
+        cmd = tcfg.get("command") or ""
+        if not cmd:
+            return None, "mode=command بس مفيش command في pulse-config.json"
+        say("      Starting your tunnel command...", "بشغّل أمر النفق بتاعك...")
+        try:
+            pr = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, bufsize=1, errors="replace")
+        except Exception as e:
+            return None, "command did not start: %s" % e
+        PUBLIC["proc"] = pr
+        if tcfg.get("hostname"):
+            PUBLIC["url"] = tcfg["hostname"].rstrip("/")
+            return pr, None
+
+        def reader_cmd():
+            try:
+                for line in pr.stdout:
+                    m = re.search(r"https://[^\s\"']+", line or "")
+                    if m and not PUBLIC["url"]:
+                        PUBLIC["url"] = m.group(0).rstrip("/")
+            except Exception:
+                pass
+
+        threading.Thread(target=reader_cmd, daemon=True).start()
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if PUBLIC["url"]:
+                return pr, None
+            if pr.poll() is not None:
+                return None, "your tunnel command exited with code %s" % pr.returncode
+            time.sleep(0.3)
+        return pr, "no public link after %ds" % timeout
+
     cf, err = ensure_cf()
     if not cf:
         return None, "download failed: %s" % err
     say("      Starting the tunnel...", "بشغّل النفق...")
+    if mode == "token":
+        tok = tcfg.get("token") or ""
+        if not tok:
+            return None, "mode=token بس مفيش token في pulse-config.json"
+        host = (tcfg.get("hostname") or "").rstrip("/")
+        say("      Starting your named tunnel...", "بشغّل النفق المسمّى...")
+        try:
+            pr = subprocess.Popen([cf, "tunnel", "--no-autoupdate", "run", "--token", tok],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                  text=True, bufsize=1, errors="replace")
+        except Exception as e:
+            return None, "cloudflared did not start: %s" % e
+        PUBLIC["proc"] = pr
+        if host:
+            PUBLIC["url"] = host
+            return pr, None
+        return pr, "mode=token محتاج hostname في pulse-config.json"
+
     try:
         pr = subprocess.Popen([cf, "tunnel", "--url", "http://127.0.0.1:%d" % port,
                                "--no-autoupdate"],
@@ -1187,6 +1471,63 @@ def tunnel_watchdog(port):
         time.sleep(5)
 
 
+CODE_FILES = ("server.py", "index.html", "content.py", "run-windows.bat", "pulse.ico", "VERSION")
+
+
+def do_update():
+    """بينزّل نسخة جديدة ويبدّل الكود بس. بيانات المستخدم في DATA_DIR ومش بتتمسح."""
+    if not UPDATE_MANIFEST:
+        return {"ok": False, "error": "مفيش رابط تحديث متظبط."}
+    try:
+        with urllib.request.urlopen(UPDATE_MANIFEST, timeout=20) as r:
+            man = json.loads(r.read().decode())
+    except Exception as e:
+        return {"ok": False, "error": "مش قادر يقرا ملف التحديث: %s" % e}
+    new_ver = str(man.get("version") or "")
+    url = man.get("url") or ""
+    if not new_ver or not url:
+        return {"ok": False, "error": "ملف التحديث ناقص."}
+    if new_ver == APP_VERSION:
+        return {"ok": True, "updated": False, "version": APP_VERSION, "note": "إنت على آخر نسخة."}
+
+    tmp = os.path.join(DATA_DIR, "update.zip")
+    stage = os.path.join(DATA_DIR, "staging")
+    try:
+        urllib.request.urlretrieve(url, tmp)
+    except Exception as e:
+        return {"ok": False, "error": "التحميل فشل: %s" % e}
+    want = (man.get("sha256") or "").lower()
+    if want:
+        import hashlib
+        h = hashlib.sha256(open(tmp, "rb").read()).hexdigest()
+        if h != want:
+            return {"ok": False, "error": "الملف مش مطابق للبصمة."}
+    try:
+        if os.path.isdir(stage):
+            shutil.rmtree(stage)
+        os.makedirs(stage, exist_ok=True)
+        import zipfile
+        with zipfile.ZipFile(tmp) as z:
+            z.extractall(stage)
+        root = stage
+        if not os.path.exists(os.path.join(root, "server.py")):
+            for d in os.listdir(stage):
+                cand = os.path.join(stage, d)
+                if os.path.isdir(cand) and os.path.exists(os.path.join(cand, "server.py")):
+                    root = cand
+                    break
+        if not os.path.exists(os.path.join(root, "server.py")):
+            return {"ok": False, "error": "الملف اللي نزل مش نسخة Pulse."}
+        for f in CODE_FILES:
+            src = os.path.join(root, f)
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(HERE, f))
+    except Exception as e:
+        return {"ok": False, "error": "التبديل فشل: %s" % e}
+    return {"ok": True, "updated": True, "from": APP_VERSION, "to": new_ver,
+            "note": "الكود اتحدّث. اقفل البرنامج وشغّله تاني. بياناتك وبطاقاتك زي ما هي."}
+
+
 def lan_ips():
     ips = []
     try:
@@ -1210,6 +1551,12 @@ def main():
     if "--port" in sys.argv:
         port = int(sys.argv[sys.argv.index("--port") + 1])
 
+    # بيانات النسخة القديمة (لو كانت جوه مجلد البرنامج) بتيجي هنا الأول،
+    # وبعدين بنرجّع الغرف اللي كانت شغالة.
+    migrate_legacy()
+    back = load_state()
+    seed_bank()
+
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
 
     say("")
@@ -1218,12 +1565,19 @@ def main():
     say("  ==================================================")
     say("")
     say("[1/3] Server started.", "السيرفر اشتغل.")
+    if back:
+        say("      Restored %d room(s) from last time." % back,
+            "رجّعت %d غرفة من آخر مرة." % back)
     say("[2/3] Same wifi:", "نفس الواي فاي:")
     for ip in lan_ips():
         say("      http://%s:%d" % (ip, port))
     say("")
 
-    if "--no-tunnel" not in sys.argv:
+    if (config()["tunnel"].get("mode") or "quick").lower() == "none":
+        say("[3/3] Tunnel off (mode=none in pulse-config.json). Wifi only.",
+            "[3/3] النفق مقفول. شبكة محلية بس.")
+        say("")
+    elif "--no-tunnel" not in sys.argv:
         say("[3/3] Public link, so a phone on mobile data can reach this computer.",
             "رابط عام، عشان موبايل على الداتا يوصل للجهاز ده.")
         pr, err = tunnel_start(port)

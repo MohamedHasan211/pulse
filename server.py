@@ -26,7 +26,7 @@ from urllib.parse import urlparse, parse_qs
 import content as C
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 UPDATE_MANIFEST = (os.environ.get("PULSE_UPDATE_URL") or
                    "https://github.com/MohamedHasan211/pulse/releases/latest/download/latest.json")
 
@@ -150,7 +150,7 @@ def migrate_legacy():
                 os.fsync(f.fileno())
             os.replace(tmp, STATE_FILE)
         except Exception as e:
-            print("!! مش قادر أنقل الحالة القديمة:", repr(e), flush=True)
+            print("!! could not migrate the old state:", repr(e), flush=True)
 
     # بنك بطاقاته: ضم بالكلام، مش استبدال
     old_bank = _read_json(LEGACY_MY)
@@ -207,7 +207,7 @@ def migrate_legacy():
             pass
 
     if any(moved[k] for k in ("rooms", "cards", "bank", "media")) or moved["state"]:
-        print("  >>> لقيت بيانات من النسخة القديمة ونقلتها: %s" % moved, flush=True)
+        print("  >>> migrated from the old in-folder location: %s" % moved, flush=True)
     return moved
 
 
@@ -312,9 +312,9 @@ def save():
                 os.fsync(f.fileno())
             os.replace(tmp2, LIVE_FILE)
         except Exception as e:
-            print("!! مش قادر أكتب الغرف:", repr(e), flush=True)
+            print("!! could not save rooms:", repr(e), flush=True)
     except Exception as e:
-        print("!! مش قادر أكتب الحالة:", repr(e), flush=True)
+        print("!! could not save state:", repr(e), flush=True)
 
 
 def wipe(code):
@@ -342,7 +342,7 @@ def wipe(code):
             os.remove(STATE_FILE)
         except FileNotFoundError:
             pass
-    print("  اتمسح %s: %d صف" % (code, removed))
+    print("  room %s wiped: %d row(s)" % (code, removed))
 
 
 def other(p):
@@ -1063,7 +1063,10 @@ class H(BaseHTTPRequestHandler):
                     link = "%s/?code=%s" % (PUBLIC["url"].rstrip("/"), g["code"])
                 else:
                     link = "http://%s/?code=%s" % (host, g["code"])
-                print("\n  غرفة %s\n  الرابط التاني: %s\n" % (g["code"], link))
+                print("", flush=True)
+                print("  ROOM CODE: %s" % g["code"], flush=True)
+                print("  Join link: %s" % link, flush=True)
+                print("", flush=True)
                 return self.ok({"roomCode": g["code"], "token": g["players"][0]["token"],
                                 "joinUrl": link,
                                 "room": view_for(g, 0)}, 201)
@@ -1280,10 +1283,8 @@ def ar_ok():
 
 
 def say(en, ar=None):
-    lines = [en]
-    if ar and ar_ok():
-        lines.append("      " + ar)
-    for ln in lines:
+    """نافذة الأوامر إنجليزي بس. العربي في التطبيق نفسه، عشان cmd بيعكسه."""
+    for ln in [en]:
         try:
             print(ln, flush=True)
         except Exception:
@@ -1564,53 +1565,49 @@ def main():
     say("   P U L S E")
     say("  ==================================================")
     say("")
-    say("[1/3] Server started.", "السيرفر اشتغل.")
-    if back:
-        say("      Restored %d room(s) from last time." % back,
-            "رجّعت %d غرفة من آخر مرة." % back)
-    say("[2/3] Same wifi:", "نفس الواي فاي:")
+    say("  Running on port %d." % port)
+    say("")
+    say("  On the same wifi:")
     for ip in lan_ips():
-        say("      http://%s:%d" % (ip, port))
+        say("    http://%s:%d" % (ip, port))
     say("")
 
     if (config()["tunnel"].get("mode") or "quick").lower() == "none":
-        say("[3/3] Tunnel off (mode=none in pulse-config.json). Wifi only.",
-            "[3/3] النفق مقفول. شبكة محلية بس.")
+        say("  Public link: off (mode=none in pulse-config.json).")
         say("")
     elif "--no-tunnel" not in sys.argv:
-        say("[3/3] Public link, so a phone on mobile data can reach this computer.",
-            "رابط عام، عشان موبايل على الداتا يوصل للجهاز ده.")
+        say("  Opening the public link...")
         pr, err = tunnel_start(port)
         if PUBLIC["url"]:
             say("")
-            say("  >>> PUBLIC URL (works from anywhere):")
-            say("  >>> " + PUBLIC["url"])
-            say("      Anyone with this link AND the 4-letter code can get in.",
-                "أي حد معاه الرابط والكود يقدر يدخل.")
+            say("  From anywhere:")
+            say("    %s" % PUBLIC["url"])
+            say("  That link plus the 4-letter code lets one person in.")
             say("")
             threading.Thread(target=tunnel_watchdog, args=(port,), daemon=True).start()
         else:
             say("")
-            say("  !! THE TUNNEL DID NOT COME UP.", "النفق ماجاش.")
-            say("  !! Step that failed: %s" % err)
+            say("  !! No public link. The wifi address above still works.")
+            say("  !! Reason: %s" % err)
             e = str(err)
             if "download" in e:
-                say("  !! No internet, or GitHub is blocked. The game still works on")
-                say("  !! your wifi with the link above. Run it again to retry the download.")
+                say("  !! No internet, or GitHub is blocked. Run it again to retry.")
             elif "exited" in e:
-                say("  !! cloudflared is installed but closed itself. Usually a network")
-                say("  !! or firewall block. The wifi link above still works.")
+                say("  !! cloudflared closed itself. Usually a network or firewall block.")
             else:
-                say("  !! cloudflared is running but Cloudflare did not give a link in time.")
-                say("  !! The wifi link above still works. Run it again to retry.")
+                say("  !! Cloudflare did not give a link in time. Run it again to retry.")
             say("")
     else:
-        say("[3/3] Tunnel skipped (--no-tunnel). Wifi only.")
+        say("  Public link: skipped (--no-tunnel). Wifi only.")
         say("")
 
-    say("  --------------------------------------------------")
-    say("  State: RAM + %s" % STATE_FILE)
-    say("  Stop with Ctrl+C", "اقفل بـ Ctrl+C")
+    codes = sorted(GAMES.keys())
+    if codes:
+        say("  Room code%s: %s" % ("s" if len(codes) > 1 else "", ", ".join(codes)))
+        say("")
+
+    say("  Data: %s" % DATA_DIR)
+    say("  Stop: Ctrl+C, or just close this window.")
     say("  --------------------------------------------------")
     say("")
     threading.Thread(target=presence_sweep, daemon=True).start()

@@ -1,4 +1,4 @@
-# Pulse — التجهيز (نسخة 1.0.0)
+# Pulse — التجهيز (نسخة 1.0.1)
 
 **في سطر واحد: بياناتك كلها في `%APPDATA%\Pulse`، والتحديث بيبدّل ملفات البرنامج بس ومش بيمسحها.**
 
@@ -77,7 +77,7 @@ powershell -c "irm https://raw.githubusercontent.com/MohamedHasan211/pulse/main/
 
 ## بناء الريليز
 
-`.github/workflows/release.yml` بيشتغل على `windows-latest` لما ترفع تاج `v1.0.0`:
+`.github/workflows/release.yml` بيشتغل على `windows-latest` لما ترفع تاج `v1.0.1`:
 
 1. بيجهّز `dist/pulse` من ملفات الكود.
 2. `dist/pulse.zip` — ده اللي سطر التثبيت والمحدّث بينزّلوه.

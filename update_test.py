@@ -79,7 +79,7 @@ try:
     check("ملف البنك موجود", os.path.exists(os.path.join(DATA, "my-cards.json")))
 
     v = req(B + "/rooms/%s/version" % code, None, H)
-    check("نسخة 1.0.0", (v.get("data") or {}).get("version") == "1.0.0", v)
+    check("نسخة 1.0.1", (v.get("data") or {}).get("version") == "1.0.1", v)
 
     print("3. نسخة جديدة بتنزل")
     stage = os.path.join(REL, "pulse")
@@ -87,17 +87,17 @@ try:
     for f in ("server.py", "index.html", "content.py", "pulse.ico"):
         shutil.copy2(os.path.join(APP, f), os.path.join(stage, f))
     s2 = open(os.path.join(stage, "server.py"), encoding="utf-8").read().replace(
-        'APP_VERSION = "1.0.0"', 'APP_VERSION = "1.0.1"')
+        'APP_VERSION = "1.0.1"', 'APP_VERSION = "1.0.2"')
     open(os.path.join(stage, "server.py"), "w", encoding="utf-8").write(s2)
     h2 = open(os.path.join(stage, "index.html"), encoding="utf-8").read().replace(
-        "<title>", "<!-- v1.0.1 --><title>")
+        "<title>", "<!-- v1.0.2 --><title>")
     open(os.path.join(stage, "index.html"), "w", encoding="utf-8").write(h2)
     zp = os.path.join(REL, "pulse.zip")
     with zipfile.ZipFile(zp, "w") as z:
         for f in os.listdir(stage):
             z.write(os.path.join(stage, f), "pulse/" + f)
     sha = hashlib.sha256(open(zp, "rb").read()).hexdigest()
-    json.dump({"version": "1.0.1", "url": "http://127.0.0.1:%d/pulse.zip" % MAN_PORT,
+    json.dump({"version": "1.0.2", "url": "http://127.0.0.1:%d/pulse.zip" % MAN_PORT,
                "sha256": sha}, open(os.path.join(REL, "latest.json"), "w"))
 
     man = subprocess.Popen([sys.executable, "-m", "http.server", str(MAN_PORT), "--directory", REL],
@@ -107,11 +107,11 @@ try:
         r = req(B + "/rooms/%s/update" % code, {}, H, timeout=40)
         d = r.get("data") or {}
         check("التحديث نجح", d.get("updated") is True, r)
-        check("النسخة الجديدة 1.0.1", d.get("to") == "1.0.1")
+        check("النسخة الجديدة 1.0.2", d.get("to") == "1.0.2")
         disk = open(os.path.join(APP, "index.html"), encoding="utf-8").read()
-        check("الكود على الديسك اتغيّر", "<!-- v1.0.1 -->" in disk)
+        check("الكود على الديسك اتغيّر", "<!-- v1.0.2 -->" in disk)
         sv = open(os.path.join(APP, "server.py"), encoding="utf-8").read()
-        check("server.py الجديد", 'APP_VERSION = "1.0.1"' in sv)
+        check("server.py الجديد", 'APP_VERSION = "1.0.2"' in sv)
 
         print("4. بياناته بعد التحديث")
         st2 = json.load(open(os.path.join(DATA, "pulse-state.json"), encoding="utf-8"))

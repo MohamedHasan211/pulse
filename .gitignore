@@ -20,3 +20,6 @@ sallama/shots/
 
 __pycache__/
 *.pyc
+
+# مخرجات البناء (pulse.zip وPulse-Setup.exe وlatest.json) مش من الكود
+dist/
